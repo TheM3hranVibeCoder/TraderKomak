@@ -1688,6 +1688,8 @@ function rebuildChart(): void {
   // Replay keeps its frozen scale and hidden live label
   adapter.setPriceAutoScale(!replay.active);
   adapter.setLastValueVisible(!replay.active);
+  // A crashed chart is rebuilt from scratch — restore the user's invert state.
+  adapter.setInvertScale(scaleInverted.value);
   requestAnimationFrame(updateAxisSizes);
   updateBadgePosition();
   recalcRects();
@@ -2259,6 +2261,9 @@ let magnetBlurCb: (() => void) | null = null;
 let shiftKeyCb: ((e: KeyboardEvent) => void) | null = null;
 let shiftBlurCb: (() => void) | null = null;
 let undoKeyCb: ((e: KeyboardEvent) => void) | null = null;
+let invertKeyCb: ((e: KeyboardEvent) => void) | null = null;
+/** Ctrl+I price-scale inversion (TradingView parity), per chart. */
+const scaleInverted = ref(false);
 let magnetAnyMoveCb: ((e: PointerEvent) => void) | null = null;
 let xhairMoveEl: HTMLElement | null = null;
 let xhairMoveCb: ((e: MouseEvent) => void) | null = null;
@@ -6065,6 +6070,28 @@ onMounted(async () => {
   window.addEventListener("keydown", onUndoKey);
   undoKeyCb = onUndoKey;
 
+  // Invert price scale — Ctrl+I, same as TradingView. Toggles high prices
+  // to the bottom and back; no toolbar button by design. Drawings, MAs,
+  // Pine plots, replay tags and demo lines are all price-anchored (they
+  // project through the chart's own price<->pixel conversion), so they
+  // follow the flip; the overlay is re-projected here to land in the same
+  // paint as the re-rendered candles.
+  const onInvertKey = (e: KeyboardEvent) => {
+    if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    // Physical key like Ctrl+Z: a Persian/Arabic layout reports "ی"/"ي",
+    // so e.key alone would make the shortcut dead on those machines.
+    if (e.code !== "KeyI" && e.key?.toLowerCase() !== "i") return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    e.preventDefault();
+    scaleInverted.value = !scaleInverted.value;
+    adapter?.setInvertScale(scaleInverted.value);
+    recalcRects();
+    extendRecalcFrames(120);
+  };
+  window.addEventListener("keydown", onInvertKey);
+  invertKeyCb = onInvertKey;
+
   // Track the cursor globally (not just over the chart) so the magnet
   // toggle replay always uses the CURRENT pointer position, even when it
   // last passed over the edit panel or a toolbar.
@@ -6276,6 +6303,9 @@ onBeforeUnmount(() => {
   }
   if (undoKeyCb) {
     window.removeEventListener("keydown", undoKeyCb);
+  }
+  if (invertKeyCb) {
+    window.removeEventListener("keydown", invertKeyCb);
   }
   window.removeEventListener("resize", updatePaneRect);
   if (magnetAnyMoveCb) {

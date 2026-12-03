@@ -46,6 +46,10 @@ export interface ChartAdapter {
   /** Freeze / unfreeze the right price scale (replay mode keeps it fixed
    *  so stepping or playing never moves the chart). */
   setPriceAutoScale(on: boolean): void;
+  /** Invert the price scale (TradingView Ctrl+I): high prices at the
+   *  bottom. Price<->pixel conversion follows, so candles, indicators,
+   *  drawings and every overlay stay attached. */
+  setInvertScale(on: boolean): void;
   /** Show / hide the series' own last-value label on the price scale
    *  (replay mode hides it and shows the replay price tag instead). */
   setLastValueVisible(on: boolean): void;
@@ -785,6 +789,10 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
 
     setPriceAutoScale(on: boolean): void {
       chart.priceScale("right").applyOptions({ autoScale: on });
+    },
+
+    setInvertScale(on: boolean): void {
+      chart.priceScale("right").applyOptions({ invertScale: on });
     },
 
     setCandleColors(o: { up: string; down: string; borderUp: string; borderDown: string; wickUp: string; wickDown: string }): void {
