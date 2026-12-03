@@ -189,7 +189,7 @@ function toCandles(response: RawOandaCandlesResponse, vols?: Map<number, number>
  * events and non-tradeable statuses (stale/indicative prices must not
  * build candles). Same rules as the server adapter.
  */
-function priceEventToTick(msg: unknown): MarketTick | null {
+export function priceEventToTick(msg: unknown): MarketTick | null {
   if (typeof msg !== "object" || msg === null) return null;
   const m = msg as Record<string, unknown>;
   if (m.type !== "PRICE") return null;

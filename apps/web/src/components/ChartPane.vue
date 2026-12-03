@@ -6041,18 +6041,25 @@ onMounted(async () => {
   // current chart actually has a drawing history (i.e. the user has drawn or
   // edited something on this symbol); opening a fresh chart does nothing.
   const onUndoKey = (e: KeyboardEvent) => {
-    if (!e.ctrlKey || e.metaKey) return;
+    if (!e.ctrlKey || e.metaKey || e.altKey) return;
+    // Match the PHYSICAL key (e.code), not e.key: with a non-Latin keyboard
+    // layout active (Persian, Arabic, Russian…) Ctrl+Z arrives as key "ظ",
+    // "ز" or "я", so the shortcut died on those machines while the toolbar
+    // button kept working. e.code is layout-independent.
+    const isZ = e.code === "KeyZ" || e.key?.toLowerCase() === "z";
+    const isY = e.code === "KeyY" || e.key?.toLowerCase() === "y";
+    if (!isZ && !isY) return;
     const sym = market.instrument;
     if (!sym) return;
     // Don't steal the shortcut while typing in an input/textarea.
     const t = e.target as HTMLElement;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-    if (e.key === "z" && e.key.toLowerCase() === "z") {
-      e.preventDefault();
+    e.preventDefault();
+    // Ctrl+Z = undo; Ctrl+Shift+Z and Ctrl+Y = redo (both conventions).
+    if (isZ && !e.shiftKey) {
       if (drawingsStore.canUndo(sym)) drawingsStore.undo(sym);
-    } else if (e.key === "y" && e.key.toLowerCase() === "y") {
-      e.preventDefault();
-      if (drawingsStore.canRedo(sym)) drawingsStore.redo(sym);
+    } else if (drawingsStore.canRedo(sym)) {
+      drawingsStore.redo(sym);
     }
   };
   window.addEventListener("keydown", onUndoKey);

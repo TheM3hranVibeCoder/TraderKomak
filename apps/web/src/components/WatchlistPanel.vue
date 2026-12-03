@@ -3,6 +3,7 @@ import { ref, onMounted, onBeforeUnmount, watch, TransitionGroup } from "vue";
 import { SEARCHABLE_INSTRUMENTS, isSearchableInstrument, providerOf, normalizeInstrument, instrumentPrecision, type Candle } from "@traderkomak/shared";
 import { useWatchlistStore } from "@/stores/watchlist";
 import { useMarketStore } from "@/stores/market";
+import { DirectWatchTicks } from "@/services/directWatchTicks";
 import { WatchWsClient } from "@/services/watchWs";
 import { fetchCandles } from "@/services/api";
 import { ctraderDirect, ctraderDirectConfigured } from "@/services/ctraderDirect";
@@ -257,11 +258,19 @@ function onClickRow(inst: string): void {
   void market.setInstrument(inst);
 }
 
-let watchWs: WatchWsClient | null = null;
+let watchWs: DirectWatchTicks | null = null;
+/** Crypto-only fallback: Binance blocks some visitors, so those rows alone
+ *  still ride the market-server WS (FX/metals never do). */
+let serverWatchWs: WatchWsClient | null = null;
 /** US30 watchlist prices ride the browser-direct cTrader connection when
- *  configured (same no-server-bandwidth policy as the chart); the server
- *  watch WS stays the source for every other provider. */
+ *  configured (same no-server-bandwidth policy as the chart); the direct
+ *  tick client below serves every other provider, so the watchlist no longer
+ *  spends market-server bandwidth. */
 let offCtraderTick: (() => void) | null = null;
+
+function cryptoWatchList(): string[] {
+  return watchlist.instruments.filter((i) => providerOf(i) === "binance");
+}
 
 function serverWatchList(): string[] {
   const all = [...watchlist.instruments];
@@ -353,9 +362,19 @@ function scheduleSeedRetry(): void {
 }
 
 onMounted(() => {
-  watchWs = new WatchWsClient((tick) => {
-    watchlist.updatePrice(tick.instrument, tick.bid, tick.ask, tick.mid, tick.timestamp);
-  });
+  watchWs = new DirectWatchTicks(
+    (tick) => {
+      watchlist.updatePrice(tick.instrument, tick.bid, tick.ask, tick.mid, tick.timestamp);
+    },
+    (blocked) => {
+      if (serverWatchWs || blocked.length === 0) return;
+      serverWatchWs = new WatchWsClient((tick) => {
+        watchlist.updatePrice(tick.instrument, tick.bid, tick.ask, tick.mid, tick.timestamp);
+      });
+      serverWatchWs.connect();
+      serverWatchWs.setInstruments(blocked);
+    }
+  );
   watchWs.connect();
   watchWs.setInstruments(serverWatchList());
 
@@ -381,6 +400,7 @@ onMounted(() => {
       // of sitting at "—" until the next live tick.
       for (const s of [...seeded]) if (!arr.includes(s)) seeded.delete(s);
       watchWs?.setInstruments(serverWatchList());
+      serverWatchWs?.setInstruments(cryptoWatchList());
       syncCtraderWatch();
       // Seed only the newly added symbol(s) — instant % for new rows
       seedRetryAttempts = 0;
@@ -392,7 +412,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (seedRetryTimer) clearTimeout(seedRetryTimer);
-  watchWs?.disconnect();
+  watchWs?.destroy();
+  serverWatchWs?.disconnect();
   if (offCtraderTick) {
     offCtraderTick();
     offCtraderTick = null;
