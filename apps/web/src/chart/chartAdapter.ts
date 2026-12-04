@@ -13,6 +13,9 @@ import {
   type IPriceLine,
   type CandlestickData,
   type Time,
+  type ISeriesPrimitive,
+  type IPrimitivePaneView,
+  type PrimitivePaneViewZOrder,
   ColorType,
   CrosshairMode,
   LineStyle,
@@ -27,12 +30,22 @@ import {
 import type { Candle } from "@traderkomak/shared";
 import { instrumentPrecision } from "@traderkomak/shared";
 
+/** Draws inside the chart pane, in CSS pixels, origin = pane top-left. */
+export type OverlayPaintFn = (ctx: CanvasRenderingContext2D, width: number, height: number) => void;
+
 export interface ChartAdapter {
   /** Exact right price-scale width, from the chart API. */
   priceScaleWidth(): number;
   /** Exact time-scale height, from the chart API. */
   timeScaleHeight(): number;
   setData(candles: Candle[]): void;
+  /** Ascending UNIX seconds of EVERY bar the caller knows about for the
+   *  current series — a superset of setData's array, which replay truncates
+   *  at the cut. Projecting a time that sits in the hidden future (a drawing
+   *  edge, a position box) needs the REAL bar spacing: uniform
+   *  seconds-per-bar extrapolation ignores session gaps, so such an edge
+   *  landed hundreds of bars off and snapped back once the gap was revealed. */
+  setBarTimes(times: readonly number[]): void;
   /** Strict tail contract: true = pure tail update applied (last-bar
    *  correction or newer-bar append). false = diverged (mid-bar correction
    *  or out-of-order bucket) — untouched; caller must do a full setData
@@ -117,6 +130,22 @@ export interface ChartAdapter {
   /** Show / hide the library's own crosshair (magnet mode replaces it with
    *  a snapping crosshair while a drawing tool is active). */
   setCrosshairVisible(on: boolean): void;
+  /** Paints the chart-owned background layers (sessions, volume profile,
+   *  pine boxes/lines/labels) on the chart's own canvas, below the candles. */
+  setOverlayPainter(fn: OverlayPaintFn | null): void;
+  /** Repaint the overlay now — call after new pixel geometry is projected. */
+  requestOverlayPaint(): void;
+  /** Paints the selection chrome (resize handles, position badges) ABOVE
+   *  the candles, in the chart's own render pass. */
+  setChromePainter(fn: OverlayPaintFn | null): void;
+  /** Repaint the chrome now — call after a selection/handle geometry change. */
+  requestChromePaint(): void;
+  /** Paints price-axis badges (the candle countdown) on the axis widget's
+   *  own top canvas — above the axis tick labels. */
+  setAxisPainter(fn: OverlayPaintFn | null): void;
+  /** Paints time-axis badges (the cursor's time tag) on the time axis's
+   *  own top canvas. */
+  setTimeAxisPainter(fn: OverlayPaintFn | null): void;
   /** Fires when an internal Lightweight-Charts call throws (render-loop
    *  corruption — e.g. the intermittent "Value is null"). The host rebuilds
    *  the chart in place instead of leaving a permanently blank canvas. */
@@ -406,8 +435,147 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     priceLineColor: "#2962ff",
   });
 
+  /* ── Chart-owned background overlay ───────────────────────────────────
+   *  Sessions, the volume profile and pine drawing objects are painted by
+   *  the library itself: a series primitive at the "bottom" z-order (above
+   *  the pane background, below the candles). The projection stays in
+   *  ChartPane — it hands over already-projected CSS pixels — so these
+   *  layers land in the chart's own render pass instead of a DOM layer that
+   *  restyled hundreds of nodes on every frame. */
+  let overlayPaint: OverlayPaintFn | null = null;
+  let overlayRequest: (() => void) | null = null;
+  const overlayRenderer = {
+    draw: (target: unknown): void => {
+      const paint = overlayPaint;
+      if (!paint) return;
+      const t = target as {
+        useMediaCoordinateSpace: (
+          cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void,
+        ) => void;
+      };
+      t.useMediaCoordinateSpace(({ context, mediaSize }) => {
+        context.save();
+        try {
+          paint(context, mediaSize.width, mediaSize.height);
+        } finally {
+          context.restore();
+        }
+      });
+    },
+  };
+  const overlayView: IPrimitivePaneView = {
+    zOrder: (): PrimitivePaneViewZOrder => "bottom",
+    renderer: () => (overlayPaint ? overlayRenderer : null),
+  };
+  const overlayViews: readonly IPrimitivePaneView[] = [overlayView];
+  const overlayPrimitive: ISeriesPrimitive<Time> = {
+    attached: (param) => {
+      overlayRequest = param.requestUpdate;
+    },
+    detached: () => {
+      overlayRequest = null;
+    },
+    paneViews: () => overlayViews,
+  };
+  series.attachPrimitive(overlayPrimitive);
+
+  /* ── Chart-owned selection chrome ────────────────────────────────────
+   *  Handles and position badges belong ABOVE the candles, so they ride a
+   *  second primitive at the "normal" z-order: LWC appends normal-order
+   *  primitive views to the series' own pane views (Series._internal_paneViews
+   *  pushes them after the candles), so they paint in the same render pass,
+   *  on the same canvas, over the series marks. "bottom" would sit under the
+   *  candles and "top" is only drawn for the hovered series (and only with
+   *  layout.hoveredSeriesOnTop), so "normal" is the layer that works. */
+  let chromePaint: OverlayPaintFn | null = null;
+  let chromeRequest: (() => void) | null = null;
+  const chromeRenderer = {
+    draw: (target: unknown): void => {
+      const paint = chromePaint;
+      if (!paint) return;
+      const t = target as {
+        useMediaCoordinateSpace: (
+          cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void,
+        ) => void;
+      };
+      t.useMediaCoordinateSpace(({ context, mediaSize }) => {
+        context.save();
+        try {
+          paint(context, mediaSize.width, mediaSize.height);
+        } finally {
+          context.restore();
+        }
+      });
+    },
+  };
+  const chromeView: IPrimitivePaneView = {
+    zOrder: (): PrimitivePaneViewZOrder => "normal",
+    renderer: () => (chromePaint ? chromeRenderer : null),
+  };
+  const chromeViews: readonly IPrimitivePaneView[] = [chromeView];
+
+  /* ── Price-axis badges (the candle countdown) ─────────────────────────
+   *  The axis strip is a SEPARATE canvas from the pane: axis-attached pane
+   *  views at the "top" z-order are painted on the axis widget's own top
+   *  canvas, after its tick marks and labels — the one surface inside LWC
+   *  where a badge can sit in the axis strip above everything the axis
+   *  draws. Same primitive, same painter switch, so one requestUpdate
+   *  refreshes both layers. Coordinates here are CSS pixels with the
+   *  origin at the axis's top-left corner. */
+  let axisPaint: OverlayPaintFn | null = null;
+  let timeAxisPaint: OverlayPaintFn | null = null;
+  /** One renderer shape for every painter: media-space canvas, CSS pixels. */
+  const axisRendererFor = (getPaint: () => OverlayPaintFn | null) => ({
+    draw: (target: unknown): void => {
+      const paint = getPaint();
+      if (!paint) return;
+      const t = target as {
+        useMediaCoordinateSpace: (
+          cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void,
+        ) => void;
+      };
+      t.useMediaCoordinateSpace(({ context, mediaSize }) => {
+        context.save();
+        try {
+          paint(context, mediaSize.width, mediaSize.height);
+        } finally {
+          context.restore();
+        }
+      });
+    },
+  });
+  const axisRenderer = axisRendererFor(() => axisPaint);
+  const axisView: IPrimitivePaneView = {
+    zOrder: (): PrimitivePaneViewZOrder => "top",
+    renderer: () => (axisPaint ? axisRenderer : null),
+  };
+  const axisViews: readonly IPrimitivePaneView[] = [axisView];
+
+  /* The time axis is the third canvas: its own top canvas is painted after
+   * the time labels, and its media width is the pane width. */
+  const timeAxisRenderer = axisRendererFor(() => timeAxisPaint);
+  const timeAxisView: IPrimitivePaneView = {
+    zOrder: (): PrimitivePaneViewZOrder => "top",
+    renderer: () => (timeAxisPaint ? timeAxisRenderer : null),
+  };
+  const timeAxisViews: readonly IPrimitivePaneView[] = [timeAxisView];
+
+  const chromePrimitive: ISeriesPrimitive<Time> = {
+    attached: (param) => {
+      chromeRequest = param.requestUpdate;
+    },
+    detached: () => {
+      chromeRequest = null;
+    },
+    paneViews: () => chromeViews,
+    priceAxisPaneViews: () => axisViews,
+    timeAxisPaneViews: () => timeAxisViews,
+  };
+  series.attachPrimitive(chromePrimitive);
 
   let lastData: Candle[] = [];
+  /** Full known bar times for the active series (see setBarTimes). */
+  let barTimes: readonly number[] = [];
 
   /* ── Moving-average overlays (pane 0 — glued to the price chart) ──────
    * Multiple instances: the registry is keyed by instance id ("ma-<n>"),
@@ -603,6 +771,58 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     return { xRef: xFrom, iRef: iFrom, pxPerBar: (xTo - xFrom) / (iTo - iFrom), barSec };
   }
 
+  /** True when barTimes is a superset whose first n entries ARE the displayed
+   *  bars: replay truncates the series at the cut, so the displayed data is a
+   *  prefix of the full list and an index into one is an index into the other. */
+  function barTimesAligned(): boolean {
+    const n = lastData.length;
+    if (n < 2 || barTimes.length < n) return false;
+    return barTimes[0] === lastData[0]!.time && barTimes[n - 1] === lastData[n - 1]!.time;
+  }
+
+  /** Time → logical index over the FULL known bars (session gaps included).
+   *  Only used for times outside the displayed data; null when the full list
+   *  is missing or not a superset of what is on screen. */
+  function fullTimeToLogical(time: number): number | null {
+    if (!barTimesAligned()) return null;
+    const n = barTimes.length;
+    const barSec = barSeconds();
+    const lastT = barTimes[n - 1]!;
+    if (time >= lastT) return fullTimeToLogical(time) ?? n - 1 + (time - lastT) / barSec;
+    let lo = 0;
+    let hi = n - 1;
+    let i = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (barTimes[mid]! <= time) {
+        i = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const t0 = barTimes[i]!;
+    const t1 = i + 1 < n ? barTimes[i + 1]! : t0 + barSec;
+    const frac = t1 > t0 ? (time - t0) / (t1 - t0) : 0;
+    return i + frac;
+  }
+
+  /** Logical index → time over the FULL known bars (session gaps included),
+   *  the inverse of fullTimeToLogical. */
+  function fullIndexToTime(i: number): number | null {
+    if (!barTimesAligned()) return null;
+    const n = barTimes.length;
+    const barSec = barSeconds();
+    if (i >= n - 1) return barTimes[n - 1]! + (i - (n - 1)) * barSec;
+    const lo = Math.floor(i);
+    const hi = lo + 1;
+    const frac = i - lo;
+    const t0 = barTimes[lo]!;
+    const t1 = barTimes[hi]!;
+    const gap = t1 - t0;
+    return gap > 0 ? t0 + frac * gap : t0 + frac * barSec;
+  }
+
   /** Bar index → time: exact bar times inside the data, uniform seconds-per-bar
    *  extrapolation beyond either end (margins / over the axis / off-pane).
    *  FRACTIONAL indices interpolate between bars (not round): rounding
@@ -613,7 +833,14 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     if (n === 0) return null;
     if (!Number.isFinite(i)) return null;
     const barSec = barSeconds();
-    if (i >= n - 1) return lastData[n - 1]!.time + (i - (n - 1)) * barSec;
+    if (i >= n - 1) {
+      // Past the displayed data (replay hides the future): follow the real
+      // bars when the caller supplied them, so an index dragged into the
+      // hidden region lands on a real bar time instead of drifting by every
+      // session gap it crosses.
+      const full = fullIndexToTime(i);
+      return full !== null ? full : lastData[n - 1]!.time + (i - (n - 1)) * barSec;
+    }
     if (i <= 0) return lastData[0]!.time + i * barSec;
     const lo = Math.floor(i);
     const hi = lo + 1;
@@ -679,6 +906,10 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
   }
 
   const impl: ChartAdapter = {
+    setBarTimes(times: readonly number[]): void {
+      barTimes = times;
+    },
+
     setData(candles: Candle[]): void {
       // Capture the user's viewport BEFORE replacing data so it survives
       // candle closes, snapshots and lazy-loads.
@@ -846,6 +1077,40 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
           horzLine: { visible: on },
         },
       });
+    },
+
+    setOverlayPainter(fn: OverlayPaintFn | null): void {
+      if (dead) return;
+      overlayPaint = fn;
+      overlayRequest?.();
+    },
+
+    requestOverlayPaint(): void {
+      if (dead) return;
+      overlayRequest?.();
+    },
+
+    setChromePainter(fn: OverlayPaintFn | null): void {
+      if (dead) return;
+      chromePaint = fn;
+      chromeRequest?.();
+    },
+
+    setAxisPainter(fn: OverlayPaintFn | null): void {
+      if (dead) return;
+      axisPaint = fn;
+      chromeRequest?.();
+    },
+
+    setTimeAxisPainter(fn: OverlayPaintFn | null): void {
+      if (dead) return;
+      timeAxisPaint = fn;
+      chromeRequest?.();
+    },
+
+    requestChromePaint(): void {
+      if (dead) return;
+      chromeRequest?.();
     },
 
     resize(width: number, height: number): void {
@@ -1016,8 +1281,17 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
         const n = lastData.length;
         const lastT = lastData[n - 1]!.time;
         const firstT = lastData[0]!.time;
+        // A time past the displayed data is the hidden future in replay mode.
+        // Map it over the FULL bar times (real spacing, gaps included) when the
+        // caller supplied them: uniform barSeconds extrapolation counted a
+        // weekend as ~200 extra bars, so a drawing edge anchored across one
+        // rendered hundreds of pixels off and snapped back once playback
+        // revealed the gap (the "drawings move and shrink, then normal" bug).
+        const logicalFull = time > lastT ? fullTimeToLogical(time) : null;
         let logical: number;
-        if (time >= lastT) {
+        if (logicalFull !== null) {
+          logical = logicalFull;
+        } else if (time >= lastT) {
           logical = n - 1 + (time - lastT) / grid.barSec;
         } else if (time <= firstT) {
           logical = (time - firstT) / grid.barSec;

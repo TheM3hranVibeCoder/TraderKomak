@@ -689,8 +689,10 @@ interface VpBarPx {
   /** Bars anchor at the range's LEFT edge and grow rightward (TV style). */
   left: number;
   width: number;
-  /** Two-tone fill in one node: up-volume hard stop then down-volume. */
-  background: string;
+  /** Two-tone fill: up-volume colour up to `upPct`, down-volume after it. */
+  upColor: string;
+  downColor: string;
+  upPct: number;
   /** Value Area rows render brighter than the rest (TV-style). */
   opacity: number;
 }
@@ -860,9 +862,14 @@ function computeVpPixels(): void {
   for (let i = 0; i < profile.rows.length; i++) {
     const row = profile.rows[i]!;
     if (row.total <= 0) continue; // no node for an empty row
-    const yTop = adapter.getPriceY(row.pHigh);
-    const yBot = adapter.getPriceY(row.pLow);
-    if (yTop === null || yBot === null || yBot <= yTop) continue;
+    const yHigh = adapter.getPriceY(row.pHigh);
+    const yLow = adapter.getPriceY(row.pLow);
+    if (yHigh === null || yLow === null) continue;
+    // Inverted price scale (Ctrl+I) puts the high row's pixel BELOW the low
+    // row's — normalise, or every bar silently disappears on a flipped chart.
+    const yTop = Math.min(yHigh, yLow);
+    const yBot = Math.max(yHigh, yLow);
+    if (yBot <= yTop) continue;
     const w = (row.total / profile.maxTotal) * maxW;
     const upPct = row.total > 0 ? Math.max(0, Math.min(100, (row.up / row.total) * 100)) : 100;
     bars.push({
@@ -871,7 +878,9 @@ function computeVpPixels(): void {
       height: Math.max(1, yBot - yTop - 1), // 1px inset — the TV rows' thin gap
       left: x1,
       width: w,
-      background: `linear-gradient(to right, ${up} 0 ${upPct}%, ${down} ${upPct}% 100%)`,
+      upColor: up,
+      downColor: down,
+      upPct,
       opacity: profile.vaRows.has(i) ? 0.85 : 0.4,
     });
   }
@@ -1447,6 +1456,11 @@ function chartIsCustomized(): boolean {
 // fields at the current theme's colors ONCE, so switching modes never moves
 // them again — only the auto ink re-adapts to the background brightness.
 watch(isDarkTheme, (isDark, wasDark) => {
+  // Canvas inks are resolved from CSS tokens through a small cache; a
+  // theme flip invalidates every one of them, otherwise the overlay keeps
+  // painting the previous theme's colours (e.g. a light replay scrim on a
+  // dark chart) until something else forces a re-resolve.
+  cssColorCache.clear();
   if (chartIsCustomized()) {
     // Bake with the PRE-flip theme pair, so the first switch freezes the
     // exact colors the user was looking at instead of jumping to the new
@@ -1574,6 +1588,14 @@ let ro: ResizeObserver | null = null;
 /** True while a chart resize is mid-flight; data commits wait one frame. */
 let chartResizeInFlight = false;
 let chartResizeFlush: (() => void) | null = null;
+/** Resize bursts are coalesced: a CSS width transition on a sibling column
+ *  (the drawing toolbar) reflows this pane on every frame, and every chart
+ *  resize is a full re-render of the whole chart — more than a software-
+ *  rendered (no-GPU) laptop can keep up with, which made the chart visibly
+ *  stutter while the column slid open or shut. */
+const RESIZE_STEP_MS = 70;
+let lastChartResizeAt = 0;
+let resizeTimer: number | null = null;
 /** Run a chart data commit now, or right after the in-flight resize lands. */
 function commitWhenStable(fn: () => void): void {
   if (chartResizeInFlight) {
@@ -1581,6 +1603,40 @@ function commitWhenStable(fn: () => void): void {
     return;
   }
   fn();
+}
+/** Apply one chart resize: size the library, re-measure the axis strips,
+ *  then re-project the overlays once the library has finished its own
+ *  re-layout. */
+function applyChartResize(width: number, height: number): void {
+  if (!adapter) return;
+  // A resize invalidates the pan-shift anchors (their screen heights and
+  // pixel baselines describe the OLD layout) — re-project exactly instead.
+  clearPanShift();
+  // Mark a resize in flight: data commits (setData/update) from watchers are
+  // deferred to the NEXT frame. Calling series.setData while LWC is inside
+  // its own resize/render cycle crashes the render loop with "Value is null"
+  // and blanks the candles until reload.
+  chartResizeInFlight = true;
+  adapter.resize(width, height);
+  // Re-measure the axis sizes on every layout change
+  updateAxisSizes();
+  // Re-project rectangles & the badge onto the NEW coordinate mapping right
+  // away — otherwise they keep the old pixel geometry (and appear to slide
+  // around) until the next pan/zoom event lands. The rAF guarantees the
+  // library has finished its own re-layout before we read coordinates.
+  requestAnimationFrame(() => {
+    chartResizeInFlight = false;
+    const flush = chartResizeFlush;
+    chartResizeFlush = null;
+    // Unmount (or a crash rebuild) landed before this frame — never flush
+    // queued data into a dead chart
+    if (!adapter) return;
+    flush?.();
+    updateBadgePosition();
+    updatePaneRect();
+    recalcRects();
+    extendRecalcFrames(300);
+  });
 }
 
 /* ── Chart crash recovery ─────────────────────────────────────────────
@@ -1657,6 +1713,10 @@ function rebuildChart(): void {
     // the chart is already broken — teardown may throw; ignore
   }
   adapter = createChartAdapter(host);
+  adapter.setOverlayPainter(paintChartLayers);
+  adapter.setChromePainter(paintChromeLayers);
+  adapter.setAxisPainter(paintPriceAxis);
+  adapter.setTimeAxisPainter(paintTimeAxis);
   applyChartStyle();
   adapter.setTheme(themeStore.theme === "dark");
   applyChartStyle(); // re-apply saved axis/crosshair colors over the theme reset
@@ -1704,6 +1764,14 @@ const displayCandles = computed(() =>
   replay.active && replay.cutoff !== null
     ? props.candles.filter((c) => c.time <= replay.cutoff!)
     : props.candles
+);
+
+/* Tail updates (live stream, snapshot merge) refresh the series without a
+   setData commit — keep the adapter's full bar times in step so replay's
+   future-anchored drawings keep projecting on real bar spacing. */
+watch(
+  () => props.candles,
+  (list) => adapter?.setBarTimes(list.map((c) => c.time))
 );
 
 /* ── Replay playback engine ─────────────────────────────────────────── */
@@ -2058,6 +2126,10 @@ function commitChartDataInner(candles: Candle[], freshMount = false): void {
   }
   const pts = maRsiPointsFor(safe);
   adapter.setData(safe);
+  // The store keeps the FULL series while replay hides everything after the
+  // cut; hand the adapter those times so drawings anchored in the hidden
+  // future project on real bar spacing instead of a uniform extrapolation.
+  adapter.setBarTimes(props.candles.map((c) => c.time));
   for (const m of pts.mas) {
     adapter.setMaStyle(m.id, m.color);
     adapter.setMaVisible(m.id, m.visible);
@@ -2280,10 +2352,9 @@ let touchHoldUpCb: ((e: PointerEvent) => void) | null = null;
 type AnyListener = EventListener;
 const countdown = ref("");
 const marketClosed = ref(false);
-/** Countdown tag width/right — matches the native price label geometry
+/** Countdown tag width — matches the native price label geometry
  *  (width = price text + padding; left-aligned with the price axis). */
 const tagW = ref(0);
-const tagRight = ref(0);
 
 /* Axis tag: the timer, styled identical to LWC's native price label and
    stacked flush directly beneath it. */
@@ -2355,7 +2426,6 @@ function updateBadgePosition(): void {
   const nativeW = adapter.getPriceLabelWidth(priceText) + 16;
   const textW = adapter.getPriceLabelWidth(countdown.value || "0") + 12; // tag padding 6px×2
   tagW.value = Math.max(nativeW, textW);
-  tagRight.value = Math.max(0, axisRightW.value - tagW.value);
 
   const timeAxis = 26;
   const paneH = containerRef.value.clientHeight - timeAxis;
@@ -2735,44 +2805,6 @@ function vlineTagDup(x: number): boolean {
   return cx !== undefined && Math.abs(cx - x) < 40;
 }
 
-/** Styles for the four default-crosshair segments. Each is a full-length
- *  line placed with transform and cropped with clip-path — paint-only
- *  updates (no layout/reflow) so fast cursor moves never stall the lines
- *  behind layout work; the dash rhythm also stays continuous across the
- *  gap because both bands share the same full-length pattern.
- *  Coordinates are viewport-absolute: the tags live in a fixed body-level
- *  layer no chart canvas can ever paint over. */
-function xhairSeg(y: number, x: number) {
-  const g = XHAIR_GAP;
-  const pr = paneRect.value;
-  return {
-    vTop: {
-      transform: `translateX(${pr.left + x - 1}px)`,
-      top: pr.top + "px",
-      bottom: innerH.value - pr.bottom + overlayBottom.value + "px",
-      clipPath: `inset(0 0 calc(100% - ${Math.max(0, y - g)}px) 0)`,
-    },
-    vBottom: {
-      transform: `translateX(${pr.left + x - 1}px)`,
-      top: pr.top + (y + g) + "px",
-      bottom: innerH.value - pr.bottom + overlayBottom.value + "px",
-      clipPath: "none",
-    },
-    hLeft: {
-      transform: `translateY(${pr.top + y - 1}px)`,
-      left: pr.left + "px",
-      right: innerW.value - pr.right + axisRightW.value + "px",
-      clipPath: `inset(0 calc(100% - ${Math.max(0, x - g)}px) 0 0)`,
-    },
-    hRight: {
-      transform: `translateY(${pr.top + y - 1}px)`,
-      left: pr.left + (x + g) + "px",
-      right: innerW.value - pr.right + axisRightW.value + "px",
-      clipPath: "none",
-    },
-  };
-}
-
 // When the magnet turns ON mid-drawing (e.g. Ctrl pressed while the cursor
 // is stationary), re-snap every in-progress anchor immediately — otherwise
 // the crosshair sticks but the half-drawn shape stays at its raw position
@@ -2835,7 +2867,6 @@ watch(magnetActive, (on) => {
     return;
   }
   // ── Magnet OFF ──
-  snapXhair.value = null;
   if (preSnap) {
     // Restore only if it's still the same in-progress drawing session
     if (preSnap.drawingObj && drawingState.value === preSnap.drawingObj && preSnap.drawing) {
@@ -2852,6 +2883,12 @@ watch(magnetActive, (on) => {
   // Replay the raw cursor position so cursor-driven corners/levels return
   // to exactly where the pointer is.
   replayPointerAt(lastPtrClient);
+  // Keep the crosshair on screen: re-project it at the same spot in cursor
+  // mode. Clearing it here left the v/h lines (and their axis tags) blank
+  // until the next mouse move — which is exactly what happened when Ctrl was
+  // released after Ctrl+Z / Ctrl+Y (the magnet watcher runs on every release).
+  if (lastPtrClient) computeSnapXhair(lastPtrClient.clientX, lastPtrClient.clientY);
+  else snapXhair.value = null;
   recalcRects();
 });
 
@@ -3239,6 +3276,866 @@ function recalcPineObjects(): void {
   }
 }
 
+/* ── Chart-owned background layers ──────────────────────────────────────
+ *  Sessions, the volume profile and pine drawing objects are no longer DOM
+ *  nodes: they are painted on the chart's own canvas (the adapter's series
+ *  primitive, below the candles). The geometry is untouched — everything
+ *  here reads the SAME projected pixel arrays the template used to bind to,
+ *  so the projection, the price scale, replay and demo mode behave exactly
+ *  as before; only where the pixels land changed (no style recalcs, no
+ *  per-node compositing while panning — the weak-GPU lag this removes). */
+
+const cssColorCache = new Map<string, string>();
+/** Resolves a theme token ("var(--text)") or any CSS colour to something a
+ *  canvas context accepts. Pine scripts pass tokens straight through. */
+function cssColor(v: string): string {
+  const raw = (v ?? "").trim();
+  if (!raw) return "transparent";
+  const cached = cssColorCache.get(raw);
+  if (cached !== undefined) return cached;
+  let out = raw;
+  const m = /^var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)$/.exec(raw);
+  if (m) {
+    const el = containerRef.value;
+    const got = el ? getComputedStyle(el).getPropertyValue(m[1]!).trim() : "";
+    out = got || (m[2] ? m[2].trim() : "transparent");
+  }
+  cssColorCache.set(raw, out);
+  return out;
+}
+
+let overlayFontFamily: string | null = null;
+/** Same family the DOM text used (canvas has no CSS cascade). */
+function overlayFont(): string {
+  if (overlayFontFamily === null) {
+    const el = containerRef.value;
+    overlayFontFamily = (el ? getComputedStyle(el).fontFamily : "") || "system-ui, sans-serif";
+  }
+  return overlayFontFamily;
+}
+
+function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.arcTo(x + w, y, x + w, y + rr, rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+  ctx.lineTo(x + rr, y + h);
+  ctx.arcTo(x, y + h, x, y + h - rr, rr);
+  ctx.lineTo(x, y + rr);
+  ctx.arcTo(x, y, x + rr, y, rr);
+  ctx.closePath();
+}
+
+/** Dashed run matching the CSS repeating-linear-gradients the volume profile
+ *  used (5px on, 4px off) — horizontal for VA lines, vertical for anchors. */
+function dashedSpan(ctx: CanvasRenderingContext2D, x: number, y: number, len: number, vertical: boolean, color: string, thickness: number): void {
+  const ON = 5;
+  const OFF = 4;
+  ctx.fillStyle = color;
+  for (let d = 0; d < len; d += ON + OFF) {
+    const seg = Math.min(ON, len - d);
+    if (seg <= 0) break;
+    if (vertical) ctx.fillRect(x, y + d, thickness, seg);
+    else ctx.fillRect(x + d, y, seg, thickness);
+  }
+}
+
+/** The adapter calls this inside the chart's own render pass. */
+function paintBackgroundLayers(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const family = overlayFont();
+
+  // ── Sessions (behind everything, as before) ──
+  const sessions = sessionPixels.value;
+  if (sessions.length) {
+    for (const b of sessions) {
+      if (!(b.width > 0) || !(b.height > 0)) continue;
+      ctx.fillStyle = b.color + "26"; // same 15% tint the stylesheet produced
+      ctx.fillRect(b.left, b.top, b.width, b.height);
+    }
+    ctx.save();
+    ctx.font = "800 9.5px " + family;
+    (ctx as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing = "0.03em";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.25)";
+    ctx.shadowBlur = 2;
+    ctx.shadowOffsetY = 1;
+    for (const b of sessions) {
+      if (!b.showLabel) continue;
+      ctx.fillStyle = b.color;
+      ctx.fillText(b.name, b.left + 5, b.top + b.labelTop);
+    }
+    ctx.restore();
+  }
+
+  // ── Pine objects: lines, then boxes, then labels (tables stay DOM) ──
+  for (const l of pineLinePx.value) {
+    ctx.save();
+    ctx.strokeStyle = cssColor(l.color);
+    ctx.lineWidth = Math.max(0.5, l.width);
+    if (l.dash) ctx.setLineDash(l.dash.split(" ").map((n) => Number(n) || 0));
+    ctx.beginPath();
+    ctx.moveTo(l.x1, l.y1);
+    ctx.lineTo(l.x2, l.y2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const b of pineBoxPx.value) {
+    if (!(b.width > 0) || !(b.height > 0)) continue;
+    const bg = cssColor(b.bg);
+    if (bg !== "transparent") {
+      ctx.fillStyle = bg;
+      ctx.fillRect(b.left, b.top, b.width, b.height);
+    }
+    const border = cssColor(b.border);
+    if (border !== "transparent") {
+      ctx.save();
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1;
+      if (b.borderStyle === "dashed") ctx.setLineDash([4, 3]);
+      else if (b.borderStyle === "dotted") ctx.setLineDash([1, 2]);
+      ctx.strokeRect(b.left + 0.5, b.top + 0.5, Math.max(0, b.width - 1), Math.max(0, b.height - 1));
+      ctx.restore();
+    }
+  }
+  for (const l of pineLabelPx.value) {
+    ctx.save();
+    ctx.font = "700 10px " + family;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    const lines = String(l.text ?? "").split("\n");
+    let textW = 0;
+    for (const ln of lines) textW = Math.max(textW, ctx.measureText(ln).width);
+    const boxW = textW + 8; // 2px 4px padding
+    const lineH = 12; // 10px font, normal line-height
+    const boxH = lines.length * lineH + 4;
+    let bx = l.x;
+    let by = l.y - boxH; // label_down: the box sits above its anchor
+    if (l.style === "label_up") by = l.y;
+    else if (l.style === "label_left") { bx = l.x - boxW; by = l.y - boxH / 2; }
+    else if (l.style === "label_right") { bx = l.x; by = l.y - boxH / 2; }
+    const bg = cssColor(l.bg);
+    if (bg !== "transparent") {
+      ctx.fillStyle = bg;
+      roundRectPath(ctx, bx, by, boxW, boxH, 3);
+      ctx.fill();
+    }
+    ctx.fillStyle = cssColor(l.color);
+    for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i]!, bx + 4, by + 2 + i * lineH);
+    ctx.restore();
+  }
+
+  // ── Fixed Range Volume Profile ──
+  if (!indicators.vpAdded || !indicators.vpVisible) return;
+  const vp = vpPixels.value;
+  if (!vp.bars.length && !vp.poc && !vp.anchors) return;
+  for (const b of vp.bars) {
+    if (!(b.width > 0) || !(b.height > 0)) continue;
+    const grad = ctx.createLinearGradient(b.left, 0, b.left + b.width, 0);
+    const stop = Math.max(0, Math.min(1, b.upPct / 100));
+    const upC = cssColor(b.upColor);
+    const downC = cssColor(b.downColor);
+    grad.addColorStop(0, upC);
+    grad.addColorStop(stop, upC);
+    grad.addColorStop(stop, downC);
+    grad.addColorStop(1, downC);
+    ctx.globalAlpha = b.opacity;
+    ctx.fillStyle = grad;
+    ctx.fillRect(b.left, b.top, b.width, b.height);
+  }
+  ctx.globalAlpha = 1;
+  if (vp.poc) {
+    ctx.fillStyle = cssColor(indicators.vpPocColor);
+    ctx.fillRect(vp.poc.left, vp.poc.top - 1, vp.poc.width, 2);
+  }
+  if (indicators.vpShowVaLines) {
+    const vaColor = cssColor(indicators.vpVaColor);
+    for (const ln of [vp.vah, vp.val]) {
+      if (!ln) continue;
+      dashedSpan(ctx, ln.left, ln.top, ln.width, false, vaColor, 1);
+    }
+  }
+  if (vp.anchors) {
+    const vaColor = cssColor(indicators.vpVaColor);
+    dashedSpan(ctx, vp.anchors.start, 0, height, true, vaColor, 1);
+    dashedSpan(ctx, vp.anchors.end, 0, height, true, vaColor, 1);
+  }
+  if (vp.pocLabel) {
+    ctx.save();
+    ctx.font = "700 10px " + family;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    const textW = ctx.measureText(vp.pocLabel.text).width;
+    const boxW = textW + 12; // 1px 6px padding
+    const boxH = 14;
+    const bx = width - 6 - boxW;
+    const by = vp.pocLabel.top - boxH / 2;
+    ctx.fillStyle = cssColor(indicators.vpPocColor);
+    roundRectPath(ctx, bx, by, boxW, boxH, 3);
+    ctx.fill();
+    ctx.fillStyle = cssColor(vp.pocLabel.ink);
+    ctx.fillText(vp.pocLabel.text, bx + 6, by + 2);
+    ctx.restore();
+  }
+}
+
+/** CSS border dash pattern for the one-click lines (their 2/3px border was
+ *  dashed by the stylesheet before this layer moved onto the canvas). */
+const SINGLE_DASH: Record<DashStyle, number[]> = { solid: [], dashed: [6, 4], dotted: [2, 4] };
+
+/** Drawing layers (rectangles, trendlines, polylines, long/short positions,
+ *  one-click lines) painted in the chart's own pass, AFTER the background
+ *  layers — the stacking order the DOM layers had. Still below the candles:
+ *  the hit layer above them keeps every pointer interaction. */
+function paintDrawingLayers(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  // ── Rectangles: fill at the stored opacity, border drawn inside the box ──
+  for (const r of rectPixels.value) {
+    if (!(r.width > 0) || !(r.height > 0)) continue;
+    const color = cssColor(r.color);
+    ctx.save();
+    if (r.filled) {
+      // Fill mode: the fill alone is the drawing — no outline at all.
+      ctx.globalAlpha = r.opacity;
+      ctx.fillStyle = color;
+      ctx.fillRect(r.left, r.top, r.width, r.height);
+      ctx.globalAlpha = 1;
+    } else {
+      // Border-only mode: the outline and nothing else. box-sizing:
+      // border-box — the CSS border sat INSIDE width/height.
+      const bw = r.selected ? 3 : 2.5;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = bw;
+      roundRectPath(ctx, r.left + bw / 2, r.top + bw / 2, Math.max(0, r.width - bw), Math.max(0, r.height - bw), 1);
+      ctx.stroke();
+    }
+    if (r.selected) {
+      // The old selection ring (box-shadow): 2px filled, 1px border-only.
+      const ring = r.filled ? 2 : 1;
+      ctx.strokeStyle = 'rgba(41, 98, 255, 0.5)';
+      ctx.lineWidth = ring;
+      ctx.strokeRect(r.left - ring / 2, r.top - ring / 2, r.width + ring, r.height + ring);
+    }
+    ctx.restore();
+  }
+
+  // ── Trendlines ──
+  for (const t of trendPixels.value) {
+    ctx.save();
+    ctx.strokeStyle = cssColor(t.color);
+    ctx.lineWidth = t.width + (t.selected ? 1 : 0);
+    ctx.lineCap = 'round';
+    const dash = DASH_ARRAY[t.dash];
+    if (dash) ctx.setLineDash(dash.split(' ').map(Number));
+    ctx.globalAlpha = t.id === '__preview' ? 0.8 : 1;
+    ctx.beginPath();
+    ctx.moveTo(t.x1, t.y1);
+    ctx.lineTo(t.x2, t.y2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ── Polylines (+ arrowhead on the last corner) ──
+  for (const pl of polyPixels.value) {
+    if (pl.pts.length < 2) continue;
+    ctx.save();
+    ctx.strokeStyle = cssColor(pl.color);
+    ctx.lineWidth = pl.width + (pl.selected ? 1 : 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const dash = DASH_ARRAY[pl.dash];
+    if (dash) ctx.setLineDash(dash.split(' ').map(Number));
+    ctx.globalAlpha = pl.id === '__preview' ? 0.8 : 1;
+    ctx.beginPath();
+    ctx.moveTo(pl.pts[0]!.x, pl.pts[0]!.y);
+    for (let i = 1; i < pl.pts.length; i++) ctx.lineTo(pl.pts[i]!.x, pl.pts[i]!.y);
+    ctx.stroke();
+    if (pl.arrowTri) {
+      // "x,y x,y x,y" from buildPolyPixel → filled triangle.
+      const tri = pl.arrowTri.split(' ').map((s) => s.split(',').map(Number));
+      if (tri.length === 3) {
+        ctx.fillStyle = cssColor(pl.color);
+        ctx.beginPath();
+        ctx.moveTo(tri[0]![0]!, tri[0]![1]!);
+        ctx.lineTo(tri[1]![0]!, tri[1]![1]!);
+        ctx.lineTo(tri[2]![0]!, tri[2]![1]!);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // ── Long / Short positions: profit + loss boxes, then 1R..NR lines ──
+  for (const ps of posPixels.value) {
+    ctx.save();
+    ctx.globalAlpha = ps.preview ? 0.12 : 0.2;
+    ctx.fillStyle = '#26a69a';
+    ctx.fillRect(ps.left, ps.profitTop, ps.width, ps.profitH);
+    ctx.fillStyle = '#ef5350';
+    ctx.fillRect(ps.left, ps.lossTop, ps.width, ps.lossH);
+    ctx.globalAlpha = 0.9;
+    ctx.strokeStyle = '#26a69a';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    for (const l of ps.levels) {
+      ctx.beginPath();
+      ctx.moveTo(ps.left, l.y);
+      ctx.lineTo(ps.left + ps.width, l.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ── One-click lines: hline / hray span from their anchor, vline is full height ──
+  for (const s of singlePixels.value) {
+    const t = s.selected ? 3 : 2;
+    ctx.save();
+    ctx.strokeStyle = cssColor(s.color);
+    ctx.lineWidth = t;
+    const dash = SINGLE_DASH[s.dash];
+    if (dash.length) ctx.setLineDash(dash);
+    ctx.beginPath();
+    if (s.kind === 'vline') {
+      ctx.moveTo(s.x + t / 2, 0);
+      ctx.lineTo(s.x + t / 2, height);
+    } else {
+      ctx.moveTo(s.kind === 'hray' ? s.x : 0, s.y + t / 2);
+      ctx.lineTo(width, s.y + t / 2);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+/* ── Selection chrome (handles + position badges) ─────────────────────
+ *  Painted ABOVE the candles by a "normal"-order chart primitive, so the
+ *  chrome lives on the chart's own canvas like the drawings do. The DOM
+ *  keeps only the invisible grab targets (hit rects, handle hit boxes, the
+ *  edit panels' real inputs) — their visible square/circle is now drawn here.
+ *  Geometry mirrors the old CSS exactly: 8x8 white handle with a 1px
+ *  #2962ff border offset -4px from its anchor, r=5 vertex dots, and the
+ *  .pos-label badges (10px/700 text, 1px border, 4px radius, top = y - 9). */
+const CHROME_HANDLE = 8;
+const CHROME_LABEL_H = 18;
+
+function paintHandle(ctx: CanvasRenderingContext2D, x: number, y: number): void {
+  ctx.save();
+  ctx.fillStyle = "#fff";
+  ctx.strokeStyle = "#2962ff";
+  ctx.lineWidth = 1;
+  roundRectPath(ctx, x + 0.5, y + 0.5, CHROME_HANDLE - 1, CHROME_HANDLE - 1, 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function paintVertex(ctx: CanvasRenderingContext2D, cx: number, cy: number): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+  ctx.fillStyle = "#fff";
+  ctx.fill();
+  ctx.strokeStyle = "#2962ff";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** One .pos-label badge. cx is the anchor: the box centers on it, or starts
+ *  there when left-aligned (the 1R..NR tags sit right of the box). */
+function paintBadge(
+  ctx: CanvasRenderingContext2D,
+  o: { text: string; cx: number; top: number; left?: boolean; color: string; border: string; bg: string; padX: number; minW?: number }
+): void {
+  ctx.save();
+  ctx.font = "700 10px " + overlayFont();
+  const textW = ctx.measureText(o.text).width;
+  const w = Math.max(o.minW ?? 0, Math.ceil(textW) + o.padX * 2 + 2);
+  const x = o.left ? o.cx : o.cx - w / 2;
+  ctx.fillStyle = o.bg;
+  ctx.strokeStyle = o.border;
+  ctx.lineWidth = 1;
+  roundRectPath(ctx, x + 0.5, o.top + 0.5, w - 1, CHROME_LABEL_H - 1, 4);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = o.color;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(o.text, x + w / 2, o.top + CHROME_LABEL_H / 2 + 0.5);
+  ctx.restore();
+}
+
+function paintChromeLayers(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  // Demo + replay are re-projected on every tick, so they are painted
+  // OUTSIDE the drag-pan translate (which only covers stale drawing pixels).
+  paintReplayLine(ctx, width, height);
+  paintDemoLines(ctx, width, height);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+  if (panShiftVector) ctx.translate(panShiftVector.dx, panShiftVector.dy);
+
+  // Same gate as the hit layer: while a drawing tool (or replay pick) is
+  // active every handle is pointer-transparent, so nothing is painted.
+  if (!drawingToolActive.value && !replay.picking) {
+    // Rectangles: 4 corners + 4 edge midpoints (CSS offsets are -4 / right:-4)
+    for (const r of rectPixels.value) {
+      if (!r.selected) continue;
+      const { left: x, top: y, width: w, height: h } = r;
+      const cx = x + w / 2;
+      const cy = y + h / 2;
+      for (const [hx, hy] of [
+        [x - 4, y - 4],
+        [x + w - 4, y - 4],
+        [x - 4, y + h - 4],
+        [x + w - 4, y + h - 4],
+        [cx - 4, y - 4],
+        [cx - 4, y + h - 4],
+        [x - 4, cy - 4],
+        [x + w - 4, cy - 4],
+      ] as const) {
+        paintHandle(ctx, hx, hy);
+      }
+    }
+
+    // Trendlines: an endpoint dot on each end
+    for (const t of trendPixels.value) {
+      if (!t.selected) continue;
+      paintVertex(ctx, t.x1, t.y1);
+      paintVertex(ctx, t.x2, t.y2);
+    }
+
+    // Polylines: a dot on every vertex
+    for (const pl of polyPixels.value) {
+      if (!pl.selected) continue;
+      for (const q of pl.pts) paintVertex(ctx, q.x, q.y);
+    }
+
+    // Positions: a corner at both ends of the TP, entry and SL lines
+    for (const ps of posPixels.value) {
+      if (!ps.selected) continue;
+      for (const y of [ps.tpY, ps.entryY, ps.slY]) {
+        paintHandle(ctx, ps.left - 4, y - 4);
+        paintHandle(ctx, ps.left + ps.width - 4, y - 4);
+      }
+    }
+
+    // One-click lines: the single drag corner (hline/vline middle, hray anchor)
+    for (const s of singlePixels.value) {
+      if (!s.selected) continue;
+      paintHandle(ctx, s.hx - 4, s.hy - 4);
+    }
+  }
+
+  // ── Position badges: R:R on the entry line (always), TP/SL %+pips while
+  //    selected, and the 1R..NR tags at the box's right edge ──
+  const ink = posLabelColors.value;
+  for (const ps of posPixels.value) {
+    if (ps.id === "__pospreview") continue;
+    const midX = ps.left + ps.width / 2;
+    paintBadge(ctx, {
+      text: ps.rr.toFixed(1),
+      cx: midX,
+      top: ps.entryY - 9,
+      color: "#2962ff",
+      border: "rgba(41, 98, 255, 0.5)",
+      bg: ink.bg,
+      padX: 5,
+    });
+    if (ps.selected) {
+      // Narrow boxes move the stats INSIDE the box (below TP / above SL)
+      const tpTop = ps.width >= 140 ? ps.tpY - 9 : ps.direction === "long" ? ps.tpY - 27 : ps.tpY + 9;
+      paintBadge(ctx, {
+        text: `TP ${ps.tpPct >= 0 ? "+" : ""}${ps.tpPct.toFixed(2)}% · ${ps.tpPips.toFixed(1)} pips`,
+        cx: midX,
+        top: tpTop,
+        color: "#26a69a",
+        border: "rgba(38, 166, 154, 0.5)",
+        bg: ink.bg,
+        padX: 5,
+      });
+      const slTop = ps.width >= 140 ? ps.slY - 9 : ps.direction === "long" ? ps.slY + 9 : ps.slY - 27;
+      paintBadge(ctx, {
+        text: `SL ${ps.slPct >= 0 ? "+" : ""}${ps.slPct.toFixed(2)}% · ${ps.slPips.toFixed(1)} pips`,
+        cx: midX,
+        top: slTop,
+        color: "#ef5350",
+        border: "rgba(239, 83, 80, 0.5)",
+        bg: ink.bg,
+        padX: 5,
+      });
+    }
+    for (const l of ps.levels) {
+      paintBadge(ctx, {
+        text: String(l.r ?? ""),
+        cx: ps.left + ps.width + 6,
+        top: l.y - 9,
+        left: true,
+        color: "#26a69a",
+        border: "rgba(38, 166, 154, 0.35)",
+        bg: ink.bg,
+        padX: 3,
+        minW: 14,
+      });
+    }
+  }
+
+  ctx.restore();
+
+  // Cursor crosshair last, and OUTSIDE the drag-pan translate: its geometry
+  // is absolute pointer pixels, so shifting it would tear it off the cursor.
+  paintCrosshairLines(ctx, width, height);
+}
+
+/** Crosshair lines, painted in the pane canvas — above candles, drawings and
+ *  handles, the way the native crosshair floats over everything. Same ink
+ *  and rhythm as the DOM overlay it replaces: 2px #758696 with a 4px on /
+ *  4px off dash. In cursor mode the lines stop XHAIR_GAP short of the
+ *  pointer so the OS cross stays clearly visible; magnet mode and Shift
+ *  snapping draw them edge to edge (there the crosshair IS the anchor). */
+function paintCrosshairLines(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const c = snapXhair.value;
+  if (!c) return;
+  const solid = shiftSnapping.value || (drawingToolActive.value && magnetActive.value);
+  const gap = XHAIR_GAP;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+  ctx.strokeStyle = "#758696";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 4]);
+  // Each segment keeps the 0-based dash phase so the pattern reads as one
+  // continuous line across the gap.
+  const vSeg = (y0: number, y1: number) => {
+    if (y1 <= y0) return;
+    ctx.lineDashOffset = -y0;
+    ctx.beginPath();
+    ctx.moveTo(c.x, y0);
+    ctx.lineTo(c.x, y1);
+    ctx.stroke();
+  };
+  const hSeg = (x0: number, x1: number) => {
+    if (x1 <= x0) return;
+    ctx.lineDashOffset = -x0;
+    ctx.beginPath();
+    ctx.moveTo(x0, c.y);
+    ctx.lineTo(x1, c.y);
+    ctx.stroke();
+  };
+  if (solid) {
+    vSeg(0, height);
+    hSeg(0, width);
+  } else {
+    vSeg(0, Math.max(0, c.y - gap));
+    vSeg(c.y + gap, height);
+    hSeg(0, Math.max(0, c.x - gap));
+    hSeg(c.x + gap, width);
+  }
+  ctx.restore();
+}
+
+/** ── Candle countdown, painted on the price axis's own canvas ──────────
+ *  TradingView glues the timer under the last-price label on the scale. It
+ *  used to be a DOM badge stacked over the axis; it now rides the axis
+ *  widget's top canvas, so it lives inside Lightweight Charts like the rest
+ *  of the chrome — same geometry as before: left-aligned in the axis strip
+ *  (x = 0), directly under the native last-value label (y = timerTop), the
+ *  axis label's own height, and the wider of the native label and the
+ *  countdown text. Only the left corners are rounded, the right edge stays
+ *  flush with the pane. */
+function paintCountdownTag(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const text = countdown.value;
+  if (!tagVisible.value || !text) return;
+  const h = smallTagH.value;
+  const w = Math.min(tagW.value, width);
+  if (!(w > 0) || !(h > 0)) return;
+  // Axis views are collected from EVERY series, so the RSI/pine panes would
+  // paint this badge on their own price axes too. Only the main pane is the
+  // candle pane — its axis canvas is as tall as pane 0.
+  const panes = adapter?.paneHeights() ?? [];
+  if (panes.length > 1 && Math.abs(height - (panes[0] ?? 0)) > 2) return;
+  const y = Math.min(Math.max(timerTop.value, 0), Math.max(0, height - h));
+  ctx.save();
+  ctx.fillStyle = cssColor("var(--accent)");
+  // border-radius: 3px 0 0 3px — left corners only
+  ctx.beginPath();
+  ctx.moveTo(w, y);
+  ctx.lineTo(3, y);
+  ctx.arcTo(0, y, 0, y + 3, 3);
+  ctx.lineTo(0, y + h - 3);
+  ctx.arcTo(0, y + h, 3, y + h, 3);
+  ctx.lineTo(w, y + h);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.font = "700 11px " + overlayFont();
+  (ctx as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing = "0.02em";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, w / 2, y + h / 2 + 0.5);
+  ctx.restore();
+}
+
+/** The cursor's price tag on the price axis: same badge as the counter —
+ *  18px tall, 11px/700 white on the accent blue, left corners rounded, right
+ *  edge flush with the axis. Centered on the pointer's price, clamped into
+ *  the axis so it never half-disappears. */
+function paintCursorPriceTag(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const c = snapXhair.value;
+  if (!c) return;
+  const tagH = 18;
+  ctx.save();
+  ctx.font = "700 11px " + overlayFont();
+  const w = Math.ceil(ctx.measureText(c.priceText).width) + 12; // 6px padding ×2
+  if (!(w > 0)) {
+    ctx.restore();
+    return;
+  }
+  const y = Math.min(Math.max(c.y - tagH / 2, 0), Math.max(0, height - tagH));
+  const x = Math.max(0, width - w);
+  ctx.fillStyle = "#2962ff";
+  ctx.beginPath();
+  ctx.moveTo(x + w, y);
+  ctx.lineTo(x + 3, y);
+  ctx.arcTo(x, y, x, y + 3, 3);
+  ctx.lineTo(x, y + tagH - 3);
+  ctx.arcTo(x, y + tagH, x + 3, y + tagH, 3);
+  ctx.lineTo(x + w, y + tagH);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(c.priceText, x + w / 2, y + tagH / 2 + 0.5);
+  ctx.restore();
+}
+
+/** The cursor's time tag on the time axis: centered under the pointer,
+ *  vertically centered in the axis strip, all four corners rounded. */
+function paintTimeAxis(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const c = snapXhair.value;
+  if (!c) return;
+  const tagH = Math.min(18, height);
+  ctx.save();
+  ctx.font = "700 11px " + overlayFont();
+  const w = Math.ceil(ctx.measureText(c.timeText).width) + 12;
+  if (!(w > 0) || !(tagH > 0)) {
+    ctx.restore();
+    return;
+  }
+  const x = c.x - w / 2;
+  const y = Math.max(0, (height - tagH) / 2);
+  ctx.fillStyle = "#2962ff";
+  roundRectPath(ctx, x, y, w, tagH, 3);
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(c.timeText, x + w / 2, y + tagH / 2 + 0.5);
+  ctx.restore();
+}
+
+/** Everything the price axis paints: the candle countdown badge, then the
+ *  cursor's price tag (which must follow the pointer even when the countdown
+ *  itself is hidden). */
+function paintPriceAxis(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  paintCountdownTag(ctx, width, height);
+  paintDemoPriceTags(ctx, width, height);
+  paintCursorPriceTag(ctx, width, height);
+}
+
+/* ── Replay cut line ──────────────────────────────────────────────────
+ *  The amber 1.5px line with its soft 8px halo and the little ▶ knob, at
+ *  the time being picked. Same geometry and inks the DOM layer used. */
+function paintReplayLine(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const x = replayVlX.value;
+  if (!replay.active || !replay.picking || x === null) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+  // Everything to the RIGHT of the line is the "future": shade it the way
+  // TradingView does so the cut reads at a glance — history on the left stays
+  // untouched, the part that replay will reveal is dimmed.
+  if (x + 1 < width) {
+    ctx.fillStyle = cssColor("var(--chart-scrim)");
+    ctx.fillRect(x + 1, 0, width - x - 1, height);
+    // Second, softer pass towards the chart background: the future's
+    // candles and drawings lose a little more opacity (they read as
+    // fading out, TradingView-style) without the band turning into a
+    // flat slab of colour.
+    ctx.fillStyle = cssColor("var(--chart-scrim-fade)");
+    ctx.fillRect(x + 1, 0, width - x - 1, height);
+  }
+  // .replay-vl.picking — amber line inside an amber glow
+  ctx.shadowColor = "rgba(245, 158, 11, 0.5)";
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = "#f59e0b";
+  ctx.fillRect(x, 0, 1.5, height);
+  ctx.shadowBlur = 0;
+  // .replay-vl-knob — panel pill with the accent ▶, centered on the line
+  ctx.font = "700 8px " + overlayFont();
+  const label = "▶";
+  const w = Math.ceil(ctx.measureText(label).width) + 6; // 3px padding ×2
+  const h = 12; // 8px line + 2px padding ×2
+  const kx = x - w / 2;
+  const ky = 6;
+  ctx.fillStyle = cssColor("var(--bg-panel)");
+  roundRectPath(ctx, kx + 0.5, ky + 0.5, Math.max(0, w - 1), h - 1, 4);
+  ctx.fill();
+  ctx.strokeStyle = cssColor("var(--accent)");
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = cssColor("var(--accent)");
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, x, ky + h / 2 + 0.5);
+  ctx.restore();
+}
+
+/* ── Demo trading layers ──────────────────────────────────────────────
+ *  Entry/SL/TP level lines (1.5px, dashed for a pending entry) plus the
+ *  left-edge labels the DOM drew: ENTRY <lot> lot / SL <lot> lot · -$risk /
+ *  TP $reward · R:R <r>. Only the invisible 9px drag strips stay DOM. */
+function paintDemoLines(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const lines = demoLines.value;
+  if (!demo.active || !lines.length) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+  for (const l of lines) {
+    ctx.save();
+    ctx.strokeStyle = cssColor(l.color);
+    ctx.lineWidth = 1.5;
+    if (l.dashed) ctx.setLineDash([6, 5]); // 6px on / 5px off, as in CSS
+    ctx.beginPath();
+    ctx.moveTo(0, l.y + 0.75);
+    ctx.lineTo(width, l.y + 0.75);
+    ctx.stroke();
+    ctx.restore();
+  }
+  // Labels only for real positions/orders — the armed draft keeps its
+  // readout in the toolbar.
+  ctx.font = "700 10px " + overlayFont();
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  for (const l of lines) {
+    if (l.id === "__draft") continue;
+    const text =
+      l.level === "entry"
+        ? `ENTRY ${l.lot} lot`
+        : l.level === "sl"
+          ? `SL ${l.lot} lot · -${l.money}`
+          : `TP ${l.money} · R:R ${l.rr}`;
+    const w = Math.ceil(ctx.measureText(text).width) + 12; // 6px padding ×2
+    const h = 15;
+    const x = 2;
+    const y = l.y - 10;
+    ctx.fillStyle = cssColor(l.color);
+    roundRectPath(ctx, x, y, w, h, 4);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.fillText(text, x + 6, y + h / 2 + 0.5);
+  }
+  ctx.restore();
+}
+
+/** Right-aligned badge on the price axis — the shape .demo-axis-tag and
+ *  .replay-price-tag shared (11px/700 white, 6px padding, left corners
+ *  rounded, right edge flush with the axis). */
+function paintRightBadge(
+  ctx: CanvasRenderingContext2D,
+  axisWidth: number,
+  top: number,
+  text: string,
+  bg: string,
+  h = 18
+): void {
+  ctx.save();
+  ctx.font = "700 11px " + overlayFont();
+  const w = Math.ceil(ctx.measureText(text).width) + 12;
+  if (!(w > 0)) {
+    ctx.restore();
+    return;
+  }
+  const x = Math.max(0, axisWidth - w);
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.moveTo(x + w, top);
+  ctx.lineTo(x + 3, top);
+  ctx.arcTo(x, top, x, top + 3, 3);
+  ctx.lineTo(x, top + h - 3);
+  ctx.arcTo(x, top + h, x + 3, top + h, 3);
+  ctx.lineTo(x + w, top + h);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x + w / 2, top + h / 2 + 0.5);
+  ctx.restore();
+}
+
+/** Demo level prices on the price scale (hidden for levels scrolled out of
+ *  the chart, like before) and the replay's live-price tag under the native
+ *  label while the replay is running. */
+function paintDemoPriceTags(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  if (demo.active) {
+    const chartH = demoChartH.value;
+    for (const l of demoLines.value) {
+      if (l.y < 9 || l.y > chartH - 10) continue;
+      paintRightBadge(ctx, width, l.y - 9, l.price.toFixed(prec.value), cssColor(l.color));
+    }
+  }
+  const rt = replayTag.value;
+  if (rt) paintRightBadge(ctx, width, rt.y, rt.text, "#26a69a");
+}
+
+/** One entry point for the adapter: clip to the pane, apply the drag-pan
+ *  shift once, then paint the background layers and the drawings in the
+ *  order they stacked in the DOM. */
+function paintChartLayers(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+  // Drag-pan fast path: slide the whole layer by the delta the DOM layers
+  // were translated by (their pixels are intentionally stale mid-pan).
+  if (panShiftVector) ctx.translate(panShiftVector.dx, panShiftVector.dy);
+  paintBackgroundLayers(ctx, width, height);
+  paintDrawingLayers(ctx, width, height);
+  ctx.restore();
+}
+
+/** Repaint when the projected pixels change — including hide/show, which
+ *  arrives as an empty array (no DOM node left to unmount). */
+/* The crosshair is canvas pixels now: every pointer move needs a repaint. */
+watch(snapXhair, () => adapter?.requestChromePaint());
+
+/* Replay cut line, replay price tag and the demo level lines/tags are
+   canvas pixels too — repaint whenever any of them moves. */
+watch(
+  [() => replay.active, () => replay.picking, () => demo.active, replayVlX, replayTag, demoLines, demoChartH],
+  () => adapter?.requestChromePaint()
+);
+
+/* The countdown ticks every 200ms and its badge geometry follows the
+   last price — every change needs its own repaint now that it is canvas
+   pixels instead of a DOM node. */
+watch([countdown, tagVisible, timerTop, tagW, smallTagH], () => adapter?.requestChromePaint());
+
+watch([sessionPixels, vpPixels, pineBoxPx, pineLabelPx, pineLinePx, rectPixels, trendPixels, polyPixels, posPixels, singlePixels, posLabelColors], () => {
+  adapter?.requestOverlayPaint();
+  adapter?.requestChromePaint();
+});
+
 function recalcRects(): void {
   if (recalcRectRaf) return;
   recalcRectRaf = requestAnimationFrame(() => {
@@ -3417,6 +4314,9 @@ function recalcRectsNow(): void {
   computeSessionBoxes();
   // Fixed Range Volume Profile (same triggers; window anchors → histogram)
   computeVpPixels();
+  // Sessions + volume profile + pine objects are painted on the chart's own
+  // canvas — hand the fresh pixels over (one request, after all three).
+  adapter.requestOverlayPaint();
   if (indicators.rsiAdded) refreshPaneHeights();
 
   // Trendlines: endpoints project directly (no min/max — a line keeps its
@@ -3707,6 +4607,8 @@ const buildPolyPixel = (
     }
   }
   setPixels(singlePixels, singleOut);
+  // Every drawing pixel just landed — repaint the chart-owned layers.
+  adapter.requestOverlayPaint();
 
   rebuildDemoLines();
   // Visible chart height for the demo tag visibility check
@@ -3830,12 +4732,10 @@ interface PanAnchors {
 }
 let panAnchors: PanAnchors | null = null;
 let panShiftActive = false;
-const drawingLayerEl = ref<HTMLElement | null>(null);
+/** Drag-pan delta for the chart-owned canvas layers — the same translate
+ *  the DOM layers got, so they stay pixel-locked without re-projecting. */
+let panShiftVector: { dx: number; dy: number } | null = null;
 const hitLayerEl = ref<HTMLElement | null>(null);
-const sessionLayerEl = ref<HTMLElement | null>(null);
-/** Position chips (ENTRY/TP/SL) render in their own layer — shifted too, or
- *  they would freeze mid-pan while their boxes move pixel-locked. */
-const posLabelLayerEl = ref<HTMLElement | null>(null);
 /** One-click lines' axis tags live in the FIXED body-level layer (outside
  *  every shifted layer): a vline's date tag is always visible and an
  *  hline/ray's price tag shows while selected — without a compensating
@@ -3868,9 +4768,11 @@ function capturePanAnchors(): void {
 function clearPanShift(): void {
   if (!panShiftActive) return;
   panShiftActive = false;
-  for (const el of [drawingLayerEl.value, hitLayerEl.value, sessionLayerEl.value, posLabelLayerEl.value, singleTimeTagBandEl.value, singlePriceTagBandEl.value]) {
+  panShiftVector = null;
+  for (const el of [hitLayerEl.value, singleTimeTagBandEl.value, singlePriceTagBandEl.value]) {
     if (el) el.style.transform = "";
   }
+  adapter?.requestOverlayPaint();
 }
 
 /** Shift the overlay layers to their exact position under the CURRENT
@@ -3891,13 +4793,13 @@ function tryPanShift(): boolean {
   // amounts — only a rigid pan passes this check.
   if (Math.abs(dx - (xB - panAnchors.xB)) > 1 || Math.abs(dy - (nB - yB)) > 1) return false;
   const t = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`;
-  if (drawingLayerEl.value) drawingLayerEl.value.style.transform = t;
   if (hitLayerEl.value) hitLayerEl.value.style.transform = t;
-  if (sessionLayerEl.value) sessionLayerEl.value.style.transform = t;
-  if (posLabelLayerEl.value) posLabelLayerEl.value.style.transform = t;
   if (singleTimeTagBandEl.value) singleTimeTagBandEl.value.style.transform = `translate3d(${dx.toFixed(2)}px, 0, 0)`;
   if (singlePriceTagBandEl.value) singlePriceTagBandEl.value.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
   panShiftActive = true;
+  panShiftVector = { dx, dy };
+  adapter?.requestOverlayPaint();
+  adapter?.requestChromePaint();
   return true;
 }
 
@@ -5498,6 +6400,10 @@ onMounted(async () => {
   await nextTick();
   if (!containerRef.value) return;
   adapter = createChartAdapter(containerRef.value);
+  adapter.setOverlayPainter(paintChartLayers);
+  adapter.setChromePainter(paintChromeLayers);
+  adapter.setAxisPainter(paintPriceAxis);
+  adapter.setTimeAxisPainter(paintTimeAxis);
   applyChartStyle();
   adapter.setTheme(themeStore.theme === "dark");
   applyChartStyle(); // re-apply saved axis/crosshair colors over the theme reset
@@ -6004,7 +6910,14 @@ onMounted(async () => {
   const onMagnetKey = (e: KeyboardEvent) => {
     if (e.key === "Control") {
       drawingsStore.setCtrlHeld(e.type === "keydown");
-      if (e.type === "keyup") snapXhair.value = null;
+      if (e.type === "keyup") {
+        // Releasing Ctrl must NOT drop the crosshair: re-project it at the
+        // last pointer position (magnet -> cursor mode) instead of wiping it
+        // and waiting for the next mouse move — Ctrl+Z / Ctrl+Y left the
+        // v/h lines invisible until the cursor was wiggled again.
+        if (lastPtrClient) computeSnapXhair(lastPtrClient.clientX, lastPtrClient.clientY);
+        else snapXhair.value = null;
+      }
     }
   };
   const onMagnetBlur = () => {
@@ -6201,34 +7114,24 @@ onMounted(async () => {
     if (!containerRef.value || !adapter) return;
     const { clientWidth, clientHeight } = containerRef.value;
     if (clientWidth === 0 || clientHeight === 0) return; // hidden mid-layout
-    // A resize invalidates the pan-shift anchors (their screen heights and
-    // pixel baselines describe the OLD layout) — re-project exactly instead.
-    clearPanShift();
-    // Mark a resize in flight: data commits (setData/update) from watchers
-    // are deferred to the NEXT frame. Calling series.setData while LWC is
-    // inside its own resize/render cycle crashes the render loop with
-    // "Value is null" and blanks the candles until reload.
-    chartResizeInFlight = true;
-    adapter.resize(clientWidth, clientHeight);
-    // Re-measure the axis sizes on every layout change
-    updateAxisSizes();
-    // Re-project rectangles & the badge onto the NEW coordinate mapping right
-    // away — otherwise they keep the old pixel geometry (and appear to slide
-    // around) until the next pan/zoom event lands. The rAF guarantees the
-    // library has finished its own re-layout before we read coordinates.
-    requestAnimationFrame(() => {
-      chartResizeInFlight = false;
-      const flush = chartResizeFlush;
-      chartResizeFlush = null;
-      // Unmount (or a crash rebuild) landed before this frame — never flush
-      // queued data into a dead chart
-      if (!adapter) return;
-      flush?.();
-      updateBadgePosition();
-      updatePaneRect();
-      recalcRects();
-      extendRecalcFrames(300);
-    });
+    // An animated sibling column reflows this pane on EVERY frame, so
+    // coalesce the burst: resize at most once per RESIZE_STEP_MS (a few
+    // coarse steps instead of ~17 full chart re-renders) and always land the
+    // settled size with a trailing pass once the slide stops.
+    const wait = lastChartResizeAt + RESIZE_STEP_MS - performance.now();
+    if (wait <= 0) {
+      lastChartResizeAt = performance.now();
+      applyChartResize(clientWidth, clientHeight);
+    } else if (resizeTimer === null) {
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        const el = containerRef.value;
+        if (!el || !adapter) return;
+        if (el.clientWidth === 0 || el.clientHeight === 0) return;
+        lastChartResizeAt = performance.now();
+        applyChartResize(el.clientWidth, el.clientHeight);
+      }, wait);
+    }
   });
   ro.observe(containerRef.value);
   // The fixed body-level tag layer tracks the pane's viewport position on
@@ -6238,6 +7141,10 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (resizeTimer !== null) {
+    clearTimeout(resizeTimer);
+    resizeTimer = null;
+  }
   document.removeEventListener("pointerdown", indSettingsOutside, true);
   // A VP anchor drag can't survive unmount — drop its listeners frozen.
   window.removeEventListener("pointermove", onVpDragMove);
@@ -6638,65 +7545,16 @@ onBeforeUnmount(() => {
       <span class="hint">Check that the market server is running and OANDA credentials are configured. On weekends the market is closed.</span>
     </div>
     <div v-if="market.isLoadingMore" class="overlay loading-more">Loading more…</div>
-    <!-- TradingView-style countdown: glued to the live-price marker on the
-         right axis. Tracks pan/zoom instantly; hides when price is off-screen
-         or the market is closed. -->
-    <!-- Timer label: identical to the native live-price label, stuck
-         directly beneath it on the price scale. -->
+    <!-- Candle countdown: painted on the price axis's own canvas now (see
+         paintCountdownTag) — directly under the native last-value label. -->
+    <!-- Pine drawing objects: lines, boxes and labels are painted on the
+         chart's own canvas (below the candles). Only tables stay DOM — they
+         are real layout (cells, borders, per-cell colours) at a pane corner. -->
     <div
-      v-if="tagVisible && candles.length > 0"
-      class="axis-tag"
-      :style="{ top: timerTop + 'px', height: smallTagH + 'px', width: tagW + 'px', right: tagRight + 'px' }"
-      :title="marketClosed ? 'Forex market is closed' : `Next ${market.timeframe} candle in`"
-    >
-      {{ countdown }}
-    </div>
-    <!-- Sessions indicator: translucent session background boxes, painted
-         behind the drawings layer (which itself sits behind the candles).
-         Non-interactive. -->
-    <div
-      v-if="sessionPixels.length"
-      ref="sessionLayerEl"
-      class="session-layer drawing-clip"
-      :style="{ right: axisRightW + 'px', bottom: overlayBottom + 'px' }"
-    >
-      <div
-        v-for="b in sessionPixels"
-        :key="b.key"
-        class="session-box"
-        :style="{ left: b.left + 'px', width: b.width + 'px', top: b.top + 'px', height: b.height + 'px', background: b.color + '26' }"
-      >
-        <span v-if="b.showLabel" class="session-label" :style="{ color: b.color, top: b.labelTop + 'px' }">{{ b.name }}</span>
-      </div>
-    </div>
-    <!-- Pine Script drawing objects: boxes, labels, lines, tables from user
-         scripts. Painted behind drawings, same layer model as session boxes. -->
-    <div
-      v-if="pineBoxPx.length || pineLabelPx.length || pineLinePx.length || pineTablePx.length"
+      v-if="pineTablePx.length"
       class="pine-objects-layer drawing-clip"
       :style="{ right: axisRightW + 'px', bottom: overlayBottom + 'px' }"
     >
-      <svg class="pine-objects-svg">
-        <line
-          v-for="l in pineLinePx"
-          :key="l.key"
-          :x1="l.x1" :y1="l.y1" :x2="l.x2" :y2="l.y2"
-          :stroke="l.color" :stroke-width="l.width" :stroke-dasharray="l.dash || undefined"
-        />
-      </svg>
-      <div
-        v-for="b in pineBoxPx"
-        :key="b.key"
-        class="pine-box"
-        :style="{ left: b.left + 'px', width: b.width + 'px', top: b.top + 'px', height: b.height + 'px', background: b.bg, border: b.border !== 'transparent' ? '1px ' + (b.borderStyle === 'dashed' ? 'dashed' : b.borderStyle === 'dotted' ? 'dotted' : 'solid') + ' ' + b.border : 'none' }"
-      ></div>
-      <div
-        v-for="l in pineLabelPx"
-        :key="l.key"
-        class="pine-label"
-        :class="'pine-label-' + (l.style || 'label_down')"
-        :style="'left:' + l.x + 'px; top:' + l.y + 'px; color:' + l.color + '; background:' + (l.bg !== 'transparent' ? l.bg : 'transparent') + '; text-align:' + l.align"
-      >{{ l.text }}</div>
       <div
         v-for="t in pineTablePx"
         :key="t.key"
@@ -6714,52 +7572,15 @@ onBeforeUnmount(() => {
         </table>
       </div>
     </div>
-    <!-- Fixed Range Volume Profile: two-tone histogram anchored at the
-         range's left edge + POC / optional Value Area lines, painted behind
-         the drawings (which themselves sit behind the candles).
-         Non-interactive. -->
+    <!-- Volume-profile hint: the only piece of the profile left in the DOM.
+         Histogram, POC/VA lines and anchor dashes are painted on the chart's
+         canvas below the candles. -->
     <div
-      v-if="indicators.vpAdded && indicators.vpVisible && (vpPixels.bars.length > 0 || vpPixels.noData)"
+      v-if="indicators.vpAdded && indicators.vpVisible && vpPixels.noData"
       class="vp-layer drawing-clip"
       :style="{ right: axisRightW + 'px', bottom: overlayBottom + 'px' }"
     >
-      <div
-        v-for="b in vpPixels.bars"
-        :key="b.key"
-        class="vp-bar"
-        :style="{ top: b.top + 'px', height: b.height + 'px', left: b.left + 'px', width: b.width + 'px', background: b.background, opacity: b.opacity }"
-      ></div>
-      <div
-        v-if="vpPixels.poc"
-        class="vp-line"
-        :style="{ top: vpPixels.poc.top + 'px', left: vpPixels.poc.left + 'px', width: vpPixels.poc.width + 'px', background: indicators.vpPocColor }"
-      ></div>
-      <div
-        v-if="vpPixels.pocLabel"
-        class="vp-poc-label"
-        :style="{ top: vpPixels.pocLabel.top + 'px', background: indicators.vpPocColor, color: vpPixels.pocLabel.ink }"
-      >{{ vpPixels.pocLabel.text }}</div>
-      <div
-        v-if="indicators.vpShowVaLines && vpPixels.vah"
-        class="vp-line vp-line-dashed"
-        :style="{ top: vpPixels.vah.top + 'px', left: vpPixels.vah.left + 'px', width: vpPixels.vah.width + 'px', backgroundImage: `repeating-linear-gradient(to right, ${indicators.vpVaColor} 0 5px, transparent 5px 9px)` }"
-      ></div>
-      <div
-        v-if="indicators.vpShowVaLines && vpPixels.val"
-        class="vp-line vp-line-dashed"
-        :style="{ top: vpPixels.val.top + 'px', left: vpPixels.val.left + 'px', width: vpPixels.val.width + 'px', backgroundImage: `repeating-linear-gradient(to right, ${indicators.vpVaColor} 0 5px, transparent 5px 9px)` }"
-      ></div>
-      <div
-        v-if="vpPixels.anchors"
-        class="vp-anchor-line"
-        :style="{ left: vpPixels.anchors.start + 'px', backgroundImage: `repeating-linear-gradient(to bottom, ${indicators.vpVaColor} 0 5px, transparent 5px 9px)` }"
-      ></div>
-      <div
-        v-if="vpPixels.anchors"
-        class="vp-anchor-line"
-        :style="{ left: vpPixels.anchors.end + 'px', backgroundImage: `repeating-linear-gradient(to bottom, ${indicators.vpVaColor} 0 5px, transparent 5px 9px)` }"
-      ></div>
-      <div v-if="vpPixels.noData" class="vp-no-data">No volume data for this instrument</div>
+      <div class="vp-no-data">No volume data for this instrument</div>
     </div>
     <!-- VP hit layer: the only VP elements that capture the pointer — the
          two anchor strips. The window body stays pointer-transparent (the
@@ -6787,105 +7608,6 @@ onBeforeUnmount(() => {
         <span class="vp-grip" :style="{ background: indicators.vpVaColor }"></span>
         <span class="vp-grip" :style="{ background: indicators.vpVaColor }"></span>
       </div>
-    </div>
-    <!-- Visible drawing layer: z-ordered BEHIND the candle painting, so a
-         small rectangle drawn on a low timeframe never covers candle bodies
-         on coarser timeframes (TradingView-style). Non-interactive. -->
-    <div
-      ref="drawingLayerEl"
-      class="drawing-layer drawing-clip"
-      :class="{ 'drawing-mode': drawingToolActive }"
-      :style="{ right: axisRightW + 'px', bottom: overlayBottom + 'px' }"
-    >
-      <div
-        v-for="rect in rectPixels"
-        :key="rect.id"
-        class="drawing-rect"
-        :class="{ preview: rect.id === '__preview', 'border-only': rect.filled === false }"
-        :style="{
-          left: rect.left + 'px',
-          top: rect.top + 'px',
-          width: rect.width + 'px',
-          height: rect.height + 'px',
-          backgroundColor: rect.filled ? rect.color : 'transparent',
-          opacity: rect.filled ? rect.opacity : 1,
-          borderColor: rect.color,
-        }"
-      ></div>
-      <!-- Trendlines render as SVG so they can be any angle. They come AFTER
-           the rectangles in DOM order so a line drawn over a rect body paints
-           on top of it (TradingView-style). -->
-      <svg class="trend-svg">
-        <line
-          v-for="t in trendPixels"
-          :key="t.id"
-          :x1="t.x1" :y1="t.y1" :x2="t.x2" :y2="t.y2"
-          :stroke="t.color"
-          :stroke-width="t.width + (t.selected ? 1 : 0)"
-          :stroke-dasharray="DASH_ARRAY[t.dash] || undefined"
-          stroke-linecap="round"
-          :opacity="t.id === '__preview' ? 0.8 : 1"
-        />
-      </svg>
-      <!-- Polylines render on top of trendlines; multi-segment + optional
-           arrowhead on the last corner. -->
-      <svg class="trend-svg poly-svg">
-        <g v-for="p in polyPixels" :key="p.id">
-          <polyline
-            :points="p.pts.map((q) => q.x + ',' + q.y).join(' ')"
-            fill="none"
-            :stroke="p.color"
-            :stroke-width="p.width + (p.selected ? 1 : 0)"
-            :stroke-dasharray="DASH_ARRAY[p.dash] || undefined"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            :opacity="p.id === '__preview' ? 0.8 : 1"
-          />
-          <polygon
-            v-if="p.arrowTri"
-            :points="p.arrowTri"
-            :fill="p.color"
-            :opacity="p.id === '__preview' ? 0.8 : 1"
-          />
-        </g>
-      </svg>
-      <!-- Long/Short positions: green profit box (entry↔TP) + red loss box
-           (entry↔SL) at 20% opacity, level lines, and 1R..NR reward lines. -->
-      <svg class="trend-svg pos-svg">
-        <g v-for="p in posPixels" :key="p.id">
-          <rect
-            :x="p.left" :y="p.profitTop" :width="p.width" :height="p.profitH"
-            fill="#26a69a"
-            :fill-opacity="p.preview ? 0.12 : 0.2"
-          />
-          <rect
-            :x="p.left" :y="p.lossTop" :width="p.width" :height="p.lossH"
-            fill="#ef5350"
-            :fill-opacity="p.preview ? 0.12 : 0.2"
-          />
-          <line
-            v-for="l in p.levels"
-            :key="l.r"
-            :x1="p.left" :y1="l.y" :x2="p.left + p.width" :y2="l.y"
-            stroke="#26a69a"
-            stroke-width="1"
-            stroke-dasharray="4 4"
-            :opacity="0.9"
-          />
-        </g>
-      </svg>
-      <!-- One-click lines: horizontal line / horizontal ray / vertical line -->
-      <div
-        v-for="s in singlePixels"
-        :key="s.id"
-        class="single-line"
-        :class="[s.kind, s.dash, { selected: s.selected }]"
-        :style="
-          s.kind === 'vline'
-            ? { left: s.x + 'px', borderColor: s.color }
-            : { top: s.y + 'px', left: s.kind === 'hray' ? s.x + 'px' : '0px', borderColor: s.color }
-        "
-      ></div>
     </div>
 
     <!-- Measure tool layer: ABOVE the candle canvases — the drawing layer
@@ -7118,98 +7840,15 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <!-- Position labels: R:R centered on the entry line (always visible);
-         TP/SL % + pips centered on their lines while selected. When the box
-         is narrower than a label the % stats move just INSIDE the box —
-         below the TP line and above the SL line — instead of beside it. -->
-    <div
-      ref="posLabelLayerEl"
-      class="pos-label-layer drawing-clip"
-      :style="{
-        right: axisRightW + 'px',
-        bottom: overlayBottom + 'px',
-        '--pos-label-bg': posLabelColors.bg,
-        '--pos-label-ink': posLabelColors.ink,
-        '--pos-label-border': posLabelColors.border,
-      }"
-    >
-      <template v-for="p in posPixels" :key="p.id">
-        <template v-if="p.id !== '__pospreview'">
-          <span
-            class="pos-label entry"
-            :style="{ top: p.entryY - 9 + 'px', left: p.left + p.width / 2 + 'px', transform: 'translateX(-50%)' }"
-          >{{ p.rr.toFixed(1) }}</span>
-          <template v-if="p.selected">
-            <span
-              class="pos-label tp"
-              :style="{
-                top: (p.width >= 140 ? p.tpY - 9 : (p.direction === 'long' ? p.tpY - 27 : p.tpY + 9)) + 'px',
-                left: p.left + p.width / 2 + 'px',
-                transform: 'translateX(-50%)',
-              }"
-            >TP {{ p.tpPct >= 0 ? '+' : '' }}{{ p.tpPct.toFixed(2) }}% · {{ p.tpPips.toFixed(1) }} pips</span>
-            <span
-              class="pos-label sl"
-              :style="{
-                top: (p.width >= 140 ? p.slY - 9 : (p.direction === 'long' ? p.slY + 9 : p.slY - 27)) + 'px',
-                left: p.left + p.width / 2 + 'px',
-                transform: 'translateX(-50%)',
-              }"
-            >SL {{ p.slPct >= 0 ? '+' : '' }}{{ p.slPct.toFixed(2) }}% · {{ p.slPips.toFixed(1) }} pips</span>
-          </template>
-          <span
-            v-for="l in p.levels"
-            :key="l.r"
-            class="pos-label rline"
-            :style="{ top: l.y - 9 + 'px', left: p.left + p.width + 6 + 'px' }"
-          >{{ l.r }}</span>
-        </template>
-      </template>
-    </div>
-
     <!-- Axis tags + crosshair, rendered in a FIXED body-level layer: nothing
          inside the chart's stacking tree (canvases included) can ever paint
          over them, on any browser. Coordinates = pane box + drawing offset. -->
     <Teleport to="body">
       <div class="axis-tag-layer-fixed">
-        <template v-if="snapXhair && (shiftSnapping || (drawingToolActive && magnetActive))">
-          <div
-            class="xhair-line v"
-            :style="{ transform: `translateX(${paneRect.left + snapXhair.x - 1}px)`, top: paneRect.top + 'px', bottom: innerH - paneRect.bottom + overlayBottom + 'px' }"
-          ></div>
-          <div
-            class="xhair-line h"
-            :style="{ transform: `translateY(${paneRect.top + snapXhair.y - 1}px)`, left: paneRect.left + 'px', right: innerW - paneRect.right + axisRightW + 'px' }"
-          ></div>
-          <div
-            class="single-price-tag"
-            :style="{ top: paneRect.top + snapXhair.y - 9 + 'px', right: innerW - paneRect.right + 'px', background: '#2962ff' }"
-          >{{ snapXhair.priceText }}</div>
-          <div
-            class="single-time-tag"
-            :style="{ left: paneRect.left + snapXhair.x + 'px', bottom: innerH - paneRect.bottom + Math.max(2, axisBottomH / 2 - 9) + 'px' }"
-          >{{ snapXhair.timeText }}</div>
-        </template>
-
-        <!-- Default overlay crosshair: four full-length lines cropped by
-             clip-path to stop short of the pointer, leaving an empty band
-             where the OS cross cursor sits alone — clearly on top, never
-             swallowed. -->
-        <template v-else-if="snapXhair">
-          <div class="xhair-line v" :style="xhairSeg(snapXhair.y, snapXhair.x).vTop"></div>
-          <div class="xhair-line v" :style="xhairSeg(snapXhair.y, snapXhair.x).vBottom"></div>
-          <div class="xhair-line h" :style="xhairSeg(snapXhair.y, snapXhair.x).hLeft"></div>
-          <div class="xhair-line h" :style="xhairSeg(snapXhair.y, snapXhair.x).hRight"></div>
-          <div
-            class="single-price-tag"
-            :style="{ top: paneRect.top + snapXhair.y - 9 + 'px', right: innerW - paneRect.right + 'px', background: '#2962ff' }"
-          >{{ snapXhair.priceText }}</div>
-          <div
-            class="single-time-tag"
-            :style="{ left: paneRect.left + snapXhair.x + 'px', bottom: innerH - paneRect.bottom + Math.max(2, axisBottomH / 2 - 9) + 'px' }"
-          >{{ snapXhair.timeText }}</div>
-        </template>
-
+        <!-- Crosshair: v/h lines + price/time tags are painted on the chart's
+             own canvases now (paintCrosshairLines / paintCursorPriceTag /
+             paintTimeAxis) — nothing left in this layer but the one-click
+             lines' axis tags. -->
         <!-- Axis tags for one-click lines: vertical line → time/date tag on
              the time scale (always); horizontal line / ray → current price
              tag on the price scale while selected. -->
@@ -7521,51 +8160,13 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- Replay mode: vertical line while picking the start point -->
-    <div
-      v-if="replay.active && replay.picking"
-      class="replay-layer drawing-clip"
-      :style="{ right: axisRightW + 'px', bottom: overlayBottom + 'px' }"
-    >
-      <div
-        v-if="replayVlX !== null"
-        class="replay-vl picking"
-        :style="{ left: replayVlX + 'px' }"
-      >
-        <span class="replay-vl-knob">▶</span>
-      </div>
-    </div>
-
-    <!-- Replay price tag: under the live price label on the price scale -->
-    <div v-if="replayTag" class="replay-price-tag" :style="{ top: replayTag.y + 'px' }">{{ replayTag.text }}</div>
-
+    <!-- Replay cut line + its ▶ knob, and the replay price tag: painted on
+         the chart's own canvases now (paintReplayLine / paintDemoPriceTags). -->
     <!-- Demo trading: entry/SL/TP lines for the active symbol's positions
          and pending orders, with drag strips and price tags on the scale -->
     <template v-if="demo.active">
-      <div class="demo-lines drawing-clip" :style="{ right: axisRightW + 'px', bottom: (overlayBottom + demoBottomH) + 'px' }">
-        <div
-          v-for="l in demoLines"
-          :key="l.id + l.level"
-          class="demo-line"
-          :class="[l.level, { dashed: l.dashed }]"
-          :style="{ top: l.y + 'px', background: l.color }"
-        ></div>
-        <!-- Left-edge line labels for open positions AND pending orders:
-             lot + $ loss on the SL line, $ reward + R:R on the TP line -->
-        <template v-for="p in demo.positions.filter((x) => x.symbol === market.instrument && x.status !== 'closed')" :key="'lbl-' + p.id">
-          <div
-            v-for="l in demoLines.filter((x) => x.id === p.id)"
-            :key="'lbl-' + l.level"
-            class="demo-line-label"
-            :class="l.level"
-            :style="{ top: l.y - 10 + 'px' }"
-          >
-            <template v-if="l.level === 'entry'">ENTRY {{ p.lot }} lot</template>
-            <template v-else-if="l.level === 'sl'">SL {{ p.lot }} lot &#183; -${{ l.money }}</template>
-            <template v-else-if="l.level === 'tp'">TP ${{ l.money }} &#183; R:R {{ l.rr }}</template>
-          </div>
-        </template>
-      </div>
+      <!-- Level lines + left-edge labels: painted on the pane canvas.
+           The drag strips below stay DOM so SL/TP/entry remain draggable. -->
       <div class="demo-hit-layer" :class="{ 'drawing-mode': replay.picking }" :style="{ right: axisRightW + 'px', bottom: (overlayBottom + demoBottomH) + 'px' }">
         <div
           v-for="l in demoLines"
@@ -7575,16 +8176,7 @@ onBeforeUnmount(() => {
           @pointerdown.stop.prevent="onDemoLineDragStart($event, l.id, l.level)"
         ></div>
       </div>
-      <div class="demo-tag-layer" :style="{ bottom: (overlayBottom + demoBottomH) + 'px' }">
-        <template v-for="l in demoLines" :key="'tag-' + l.id + l.level">
-          <div
-            v-if="l.y >= 9 && l.y <= demoChartH - 10"
-            class="demo-axis-tag"
-            :class="l.level"
-            :style="{ top: l.y - 9 + 'px' }"
-          >{{ l.price.toFixed(prec) }}</div>
-        </template>
-      </div>
+      <!-- Level price tags on the scale: painted on the price axis canvas. -->
     </template>
 
     <!-- Demo money management (compact, top-right, collapsible) -->
@@ -8404,6 +8996,7 @@ onBeforeUnmount(() => {
 .chart-pane {
   position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   /* Gradient painted in CSS (not by the charting canvas) so the drawing
      layer can sit between this background and the candle canvas */
@@ -8422,6 +9015,7 @@ onBeforeUnmount(() => {
 }
 .chart-container {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   width: 100%;
   /* cross cursor over the chart at all times (TradingView-style) */
@@ -9345,10 +9939,11 @@ onBeforeUnmount(() => {
 .trend-hit:hover {
   cursor: pointer;
 }
+/* Grab target only — the dot itself is painted on the chart canvas. */
 .trend-handle {
   pointer-events: all;
-  fill: #fff;
-  stroke: #2962ff;
+  fill: transparent;
+  stroke: transparent;
   stroke-width: 1.5;
   cursor: pointer;
 }
@@ -9358,12 +9953,14 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: -6px;
 }
+/* Grab target only — the visible square is painted on the chart canvas
+   (above the candles), so the DOM node stays fully transparent. */
 .resize-handle {
   position: absolute;
   width: 8px;
   height: 8px;
-  background: #fff;
-  border: 1px solid #2962ff;
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: 2px;
   pointer-events: auto;
 }

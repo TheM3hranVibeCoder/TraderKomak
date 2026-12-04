@@ -32,6 +32,11 @@
   --btn-hover: rgba(255, 255, 255, 0.11);
   --chart-bg: #0d1220;
   --chart-grid: rgba(148, 163, 205, 0.06);
+  /* Replay picker: the "future" side of the cut line, TradingView-style */
+  --chart-scrim: rgba(6, 10, 22, 0.6);
+  /* Second pass over the future side: pushes its candles/drawings a
+     little further towards the chart background (fading, not tinting) */
+  --chart-scrim-fade: rgba(9, 14, 28, 0.34);
   /* Painted in CSS so the drawing layer can sit between it and the candles */
   --chart-bg-gradient: linear-gradient(180deg, #171a3a 0%, #0b1120 100%);
   --bg-watchlist: linear-gradient(180deg, rgba(18, 24, 44, 0.82) 0%, rgba(15, 20, 38, 0.72) 40%, rgba(22, 18, 42, 0.78) 75%, rgba(13, 17, 32, 0.82) 100%);
@@ -74,6 +79,8 @@
   --btn-hover: rgba(15, 23, 42, 0.09);
   --chart-bg: #ffffff;
   --chart-grid: #f1f5f9;
+  --chart-scrim: rgba(132, 142, 162, 0.3);
+  --chart-scrim-fade: rgba(255, 255, 255, 0.38);
   --chart-bg-gradient: linear-gradient(180deg, #e4e9ff 0%, #fdf2f8 100%);
   --bg-watchlist: linear-gradient(180deg, rgba(240, 244, 255, 0.85) 0%, rgba(248, 250, 255, 0.72) 40%, rgba(252, 244, 252, 0.78) 75%, rgba(238, 243, 255, 0.85) 100%);
   --radius-lg: 14px;

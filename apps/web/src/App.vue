@@ -464,18 +464,30 @@ function onTimeframeChange(next: Timeframe): void {
   50% { opacity: 1; transform: scale(1); }
 }
 /* Drawing-toolbar collapse now works on EVERY screen size (the tools-tab
-   below toggles it) — same slide animation as the phone rail. */
+   below toggles it). The column is an OVERLAY that slides on the compositor
+   (transform only), exactly like the phone watchlist drawer: animating its
+   WIDTH reflowed the chart on every frame, and every chart resize is a full
+   re-render of the whole chart — on a laptop without a graphics card the
+   chart visibly shook for the length of the slide. The chart's space is now
+   reclaimed in ONE instant step, so the library resizes once per toggle and
+   the slide itself touches no layout. */
 .main :deep(.drawing-toolbar) {
-  transition: width 280ms cubic-bezier(0.32, 0.72, 0, 1), min-width 280ms cubic-bezier(0.32, 0.72, 0, 1);
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 60;
+  transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform;
 }
 .main:not(.tools-open) :deep(.drawing-toolbar) {
-  width: 0;
-  min-width: 0;
-  padding-left: 0;
-  padding-right: 0;
+  transform: translateX(-100%);
+  pointer-events: none;
   border-right-color: transparent;
-  overflow: hidden;
 }
+/* Keep the chart clear of the column while it is open — instant, so it costs
+   exactly one chart resize per toggle instead of one per animation frame. */
+.main.tools-open :deep(.chart-pane) { margin-left: 50px; }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
    collapsed → tab hugs the screen edge, arrow points right (expand). */
@@ -528,6 +540,7 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
+  .main.tools-open :deep(.chart-pane) { margin-left: 44px; }
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
      right — chart gets the full width. (The drawing toolbar collapses on
