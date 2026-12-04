@@ -507,20 +507,20 @@ function onTimeframeChange(next: Timeframe): void {
   pointer-events: none;
   border-right-color: transparent;
 }
-/* NO LWC resize during the slide: any resize re-renders LWC (incl. price
-   scale) which takes ~1s on no-GPU laptops and shakes the whole chart. The
-   toolbar itself is a GPU-composited overlay that slides in/out over the
-   chart's left edge; the chart's space is reclaimed in ONE instant step
-   (margin, no transition) so the library resizes exactly once per toggle —
-   the slide never touches layout and the chart never shakes. The chart now
-   genuinely widens when the rail is collapsed (TradingView layout). */
+/* The chart's left edge glides in lock-step with the toolbar (same 320ms
+   curve), and the chart is resized on every frame of that glide — the same
+   frame-by-frame tracking the watchlist/chat/news panels use. Animating
+   `margin-left` is cheap (layout only); what used to shake was a coarse,
+   stepped resize leaving the canvas a couple of frames behind the moving
+   edge. Per-frame resizing + the right-pinned canvas (see ChartPane) keeps
+   the price scale welded to the pane's fixed right edge, so there is no
+   snap at either end of the slide. */
 .main .chart-pane {
   margin-left: 0;
-  /* Never animate this: a per-frame width change re-renders LWC every frame. */
-  transition: none;
+  transition: margin-left 320ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 .main.tools-open .chart-pane {
-  /* toolbar width + the chart's own 8px gutter, applied in one snap */
+  /* toolbar width + the chart's own 8px gutter */
   margin-left: 50px;
 }
 
