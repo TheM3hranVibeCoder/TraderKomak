@@ -1587,22 +1587,23 @@ let adapter: ChartAdapter | null = null;
 let ro: ResizeObserver | null = null;
 /** True while a chart resize is mid-flight; data commits wait one frame. */
 let chartResizeInFlight = false;
-let chartResizeFlush: (() => void) | null = null;
-/** Resize bursts are coalesced: a CSS width transition on a sibling column
- *  (the drawing toolbar) reflows this pane on every frame, and every chart
- *  resize is a full re-render of the whole chart — more than a software-
- *  rendered (no-GPU) laptop can keep up with, which made the chart visibly
- *  stutter while the column slid open or shut. */
-const RESIZE_STEP_MS = 70;
-let lastChartResizeAt = 0;
+/** While a panel or rail animates its width, this pane is re-laid-out on
+ *  EVERY frame. Each of those ticks resizes the chart once (see the
+ *  ResizeObserver below), so the candles, the axes and the price scale ride
+ *  the moving edge — a coarse step (the old 70ms coalescing) made the chart
+ *  visibly trail the panel and the price scale arrive late. Either way the
+ *  library renders once per displayed frame; this just never skips one. */
+const RESIZE_SETTLE_MS = 90;
 let resizeTimer: number | null = null;
-/** Last observed viewport-left of the chart box — a change means the pane
- *  was re-laid-out discretely (rail/fullscreen snap) rather than animated. */
-let lastContainerLeft: number | null = null;
+/** The size the last applied resize landed on — the settle pass compares. */
+let lastAppliedW = 0;
+let lastAppliedH = 0;
+/** Commits deferred out of an in-flight resize, in arrival order. */
+let chartResizeFlush: (() => void)[] = [];
 /** Run a chart data commit now, or right after the in-flight resize lands. */
 function commitWhenStable(fn: () => void): void {
   if (chartResizeInFlight) {
-    chartResizeFlush = fn;
+    chartResizeFlush.push(fn);
     return;
   }
   fn();
@@ -1621,6 +1622,8 @@ function applyChartResize(width: number, height: number): void {
   // and blanks the candles until reload.
   chartResizeInFlight = true;
   adapter.resize(width, height);
+  lastAppliedW = width;
+  lastAppliedH = height;
   // Re-measure the axis sizes on every layout change
   updateAxisSizes();
   // Re-project rectangles & the badge onto the NEW coordinate mapping right
@@ -1629,12 +1632,12 @@ function applyChartResize(width: number, height: number): void {
   // library has finished its own re-layout before we read coordinates.
   requestAnimationFrame(() => {
     chartResizeInFlight = false;
-    const flush = chartResizeFlush;
-    chartResizeFlush = null;
+    const queued = chartResizeFlush;
+    chartResizeFlush = [];
     // Unmount (or a crash rebuild) landed before this frame — never flush
     // queued data into a dead chart
     if (!adapter) return;
-    flush?.();
+    for (const fn of queued) fn();
     updateBadgePosition();
     updatePaneRect();
     recalcRects();
@@ -7118,42 +7121,30 @@ onMounted(async () => {
   countdownTimer = setInterval(updateCountdown, 200);
 
   ro = new ResizeObserver(() => {
-    if (!containerRef.value || !adapter) return;
-    const { clientWidth, clientHeight } = containerRef.value;
+    const el = containerRef.value;
+    if (!el || !adapter) return;
+    const { clientWidth, clientHeight } = el;
     if (clientWidth === 0 || clientHeight === 0) return; // hidden mid-layout
-    // A left-edge shift means a DISCRETE layout snap (the drawing rail
-    // reserving/releasing its 42px, fullscreen), not an animated column
-    // squeezing one edge frame by frame. Those must resize on this very
-    // observer tick: deferring them makes the chart pop a beat after the
-    // toolbar has already moved. The RTL-safe right-anchored host (see
-    // `.tv-lightweight-charts` below) keeps the scale still in the frame
-    // the library's own async resize spends a beat behind.
-    const left = containerRef.value.getBoundingClientRect().left;
-    const snapped = lastContainerLeft !== null && Math.abs(left - lastContainerLeft) > 0.5;
-    lastContainerLeft = left;
-    // An animated sibling column reflows this pane on EVERY frame, so
-    // coalesce the burst: resize at most once per RESIZE_STEP_MS (a few
-    // coarse steps instead of ~17 full chart re-renders) and always land the
-    // settled size with a trailing pass once the slide stops.
-    const wait = snapped ? 0 : lastChartResizeAt + RESIZE_STEP_MS - performance.now();
-    if (wait <= 0) {
-      // A discrete snap should not also land a queued trailing pass later.
-      if (resizeTimer !== null) {
-        clearTimeout(resizeTimer);
-        resizeTimer = null;
+    if (clientWidth === lastAppliedW && clientHeight === lastAppliedH) return;
+    // One observer tick == one frame of whatever moved this box (a panel
+    // width transition, a rail collapse, fullscreen). Resize on every tick:
+    // the chart redraws at the new size on the next frame, so the candles,
+    // the time axis and the price scale stay welded to the edge that is
+    // moving. Stepping the resize (the old 70ms coalescing) is what made the
+    // chart lag behind the panel and the scale numbers arrive late.
+    applyChartResize(clientWidth, clientHeight);
+    // Safety net: land the settled size once the burst stops, in case the
+    // final frame coalesced with another layout pass.
+    if (resizeTimer !== null) clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = null;
+      const lane = containerRef.value;
+      if (!lane || !adapter) return;
+      if (lane.clientWidth === 0 || lane.clientHeight === 0) return;
+      if (lane.clientWidth !== lastAppliedW || lane.clientHeight !== lastAppliedH) {
+        applyChartResize(lane.clientWidth, lane.clientHeight);
       }
-      lastChartResizeAt = performance.now();
-      applyChartResize(clientWidth, clientHeight);
-    } else if (resizeTimer === null) {
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = null;
-        const el = containerRef.value;
-        if (!el || !adapter) return;
-        if (el.clientWidth === 0 || el.clientHeight === 0) return;
-        lastChartResizeAt = performance.now();
-        applyChartResize(el.clientWidth, el.clientHeight);
-      }, wait);
-    }
+    }, RESIZE_SETTLE_MS);
   });
   ro.observe(containerRef.value);
   // The fixed body-level tag layer tracks the pane's viewport position on
