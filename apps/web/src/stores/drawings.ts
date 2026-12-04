@@ -97,15 +97,39 @@ export interface DrawingSnapshot {
   singles: Record<SingleKind, SingleDrawing[]>;
 }
 
-const STORAGE_KEY = "tk-drawings";
+// v2: the drawing pipeline moved from DOM overlays to an LWC canvas primitive
+// (stage 1 & 2). Drawings saved by the old overlay-era code can carry stale
+// shapes / missing fields that the new renderer projects poorly (laggy chart).
+// Bumping the storage key starts every client on a clean slate so all new
+// drawings are created by the new system; the one-time cleanup below drops
+// the legacy keys so they don't linger in localStorage.
+const STORAGE_KEY = "tk-drawings-v2";
 const STORAGE_KEY_LAST_RECT_STYLE = "tk-drawings-last-rect-style";
 const STORAGE_KEY_LAST_LINE_STYLE = "tk-drawings-last-line-style";
 const STORAGE_KEY_LAST_POLY_STYLE = "tk-drawings-last-poly-style";
 const STORAGE_KEY_LAST_SINGLE_STYLE = "tk-drawings-last-single-style";
-const STORAGE_KEY_LINES = "tk-drawings-lines";
-const STORAGE_KEY_POLYS = "tk-drawings-polys";
-const STORAGE_KEY_POSITIONS = "tk-drawings-positions";
-const STORAGE_KEY_SINGLES = "tk-drawings-singles";
+const STORAGE_KEY_LINES = "tk-drawings-lines-v2";
+const STORAGE_KEY_POLYS = "tk-drawings-polys-v2";
+const STORAGE_KEY_POSITIONS = "tk-drawings-positions-v2";
+const STORAGE_KEY_SINGLES = "tk-drawings-singles-v2";
+
+// One-time cleanup of legacy (overlay-era) drawing storage so it doesn't
+// linger in localStorage after the v2 migration. Safe to run on every load:
+// removeItem on a missing key is a no-op.
+if (typeof window !== "undefined") {
+  for (const legacyKey of [
+    "tk-drawings",
+    "tk-drawings-lines",
+    "tk-drawings-polys",
+    "tk-drawings-positions",
+    "tk-drawings-singles",
+  ]) {
+    try {
+      window.localStorage.removeItem(legacyKey);
+    } catch {}
+  }
+}
+
 export const DEFAULT_LINE_WIDTH = 2;
 /** Swatches shown directly in the edit panels (black always visible). */
 export const PANEL_COLORS = [

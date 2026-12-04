@@ -29,6 +29,10 @@ interface CloudData {
     positions?: Record<string, unknown[]>;
     singles?: Record<string, Record<string, unknown[]>>;
   };
+  /** Version of the drawing pipeline that produced `drawings`. Bumped when
+   *  the renderer changes incompatibly so legacy drawings are discarded
+   *  instead of being restored (and re-pushed) on the new code. */
+  drawingsVersion?: number;
   watchlist?: string[];
   instrument?: string;
   timeframe?: string;
@@ -133,11 +137,11 @@ const FORCE_KEY = "tk-force-cloud-apply";
 const ACCOUNT_KEYS = [
   "tk-chart-style",
   "tk-chart-templates",
-  "tk-drawings",
-  "tk-drawings-lines",
-  "tk-drawings-polys",
-  "tk-drawings-positions",
-  "tk-drawings-singles",
+  "tk-drawings-v2",
+  "tk-drawings-lines-v2",
+  "tk-drawings-polys-v2",
+  "tk-drawings-positions-v2",
+  "tk-drawings-singles-v2",
   "tk-watchlist",
   "tk-instrument",
   "tk-timeframe",
@@ -182,6 +186,7 @@ function snapshot(): CloudData {
       positions: JSON.parse(JSON.stringify(d.positions)),
       singles: JSON.parse(JSON.stringify(d.singles)),
     },
+    drawingsVersion: 2,
     watchlist: [...w.instruments],
     instrument: m.instrument,
     timeframe: m.timeframe,
@@ -433,6 +438,26 @@ function applyLocal(cloud: CloudData, localBefore?: LocalDrawingsSnapshot): numb
     // settle.
 
     if (cloud.drawings && typeof cloud.drawings === "object") {
+      // Legacy (pre-v2) drawings were saved by the old DOM-overlay renderer
+      // and project poorly on the new LWC canvas primitive (laggy chart).
+      // Discard them instead of restoring, and schedule a push so the cloud
+      // row is cleared too. New drawings (drawingsVersion === 2) restore
+      // normally.
+      if (cloud.drawingsVersion !== 2) {
+        try {
+          d.drawings = {} as typeof d.drawings;
+          d.lines = {} as typeof d.lines;
+          d.polys = {} as typeof d.polys;
+          d.positions = {} as typeof d.positions;
+          d.singles = { hline: {}, hray: {}, vline: {} } as typeof d.singles;
+          localStorage.setItem("tk-drawings-v2", "{}");
+          localStorage.setItem("tk-drawings-lines-v2", "{}");
+          localStorage.setItem("tk-drawings-polys-v2", "{}");
+          localStorage.setItem("tk-drawings-positions-v2", "{}");
+          localStorage.setItem("tk-drawings-singles-v2", JSON.stringify({ hline: {}, hray: {}, vline: {} }));
+        } catch {}
+        rescued += 1;
+      } else {
       const src = cloud.drawings;
       const before = localBefore ?? snapshotLocalDrawings();
       if (src.rects && typeof src.rects === "object") {
@@ -463,13 +488,14 @@ function applyLocal(cloud: CloudData, localBefore?: LocalDrawingsSnapshot): numb
       // The store keeps its persist helpers private — write the same
       // localStorage keys directly so a refresh keeps the cloud state.
       try {
-        localStorage.setItem("tk-drawings", JSON.stringify(d.drawings));
-        localStorage.setItem("tk-drawings-lines", JSON.stringify(d.lines));
-        localStorage.setItem("tk-drawings-polys", JSON.stringify(d.polys));
-        localStorage.setItem("tk-drawings-positions", JSON.stringify(d.positions));
-        localStorage.setItem("tk-drawings-singles", JSON.stringify(d.singles));
+        localStorage.setItem("tk-drawings-v2", JSON.stringify(d.drawings));
+        localStorage.setItem("tk-drawings-lines-v2", JSON.stringify(d.lines));
+        localStorage.setItem("tk-drawings-polys-v2", JSON.stringify(d.polys));
+        localStorage.setItem("tk-drawings-positions-v2", JSON.stringify(d.positions));
+        localStorage.setItem("tk-drawings-singles-v2", JSON.stringify(d.singles));
       } catch {}
-    }
+      } // close else (v2 restore path)
+    } // close if (cloud.drawings...)
 
     if (Array.isArray(cloud.watchlist)) {
       const list = [...new Set(cloud.watchlist.filter((x): x is string => typeof x === "string"))];
