@@ -4660,13 +4660,12 @@ const buildPolyPixel = (
 function recalcFrame(): void {
   recalcRaf = 0;
   updateBadgePosition();
-  // While the drag-pan shift carries the overlays, their children stay
-  // untouched — re-projecting here would fight the shift (see the
-  // pan-shift block). The shift ends with the pan, which re-projects.
-  // Exception: demo lines are NOT in a shifted layer (their left-edge
-  // labels must not slide), so they keep re-projecting every frame —
-  // they're a handful of y-only projections, cheap even on weak hardware.
-  if (!panShiftActive) recalcRectsNow();
+  // During a pan, projection is handled synchronously by the visible-range
+  // callback (which LWC fires during its own render with final coords),
+  // so re-projecting here too would just duplicate work on weak hardware.
+  // Demo lines are NOT in a shifted layer, so they keep re-projecting
+  // every frame — they're a handful of y-only projections, cheap.
+  if (!pointerHeld) recalcRectsNow();
   else if (demo.active) rebuildDemoLines();
   // After a fresh load the chart layout (time/price scales) may not be
   // settled when the first re-projection runs — some drawings then fail to
