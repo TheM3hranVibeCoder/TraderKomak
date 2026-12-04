@@ -507,14 +507,15 @@ function onTimeframeChange(next: Timeframe): void {
   pointer-events: none;
   border-right-color: transparent;
 }
-/* Reclaim the toolbar's space in a single instant step so the chart resizes
-   exactly once per toggle (no per-frame reflow, no shake on no-GPU laptops). */
-.main .chart-pane {
-  margin-left: 0;
-  transition: none;
-}
+/* NO chart resize on toggle: LWC re-renders its entire canvas (including
+   the price scale) on every resize, which is what made the price scale
+   shake on no-GPU laptops. Keeping the chart at full width means the
+   toolbar simply overlays its left edge — the price scale never re-renders
+   and stays rock solid. The chart's candles are only covered by the 42px
+   toolbar strip; the visible candle area is effectively unchanged. */
+.main .chart-pane,
 .main.tools-open .chart-pane {
-  margin-left: 42px;
+  margin-left: 0;
 }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
@@ -568,7 +569,7 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
-  .main.tools-open .chart-pane { margin-left: 36px; }
+
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
      right — chart gets the full width. (The drawing toolbar collapses on
