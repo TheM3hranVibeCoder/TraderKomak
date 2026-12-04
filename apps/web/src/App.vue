@@ -485,9 +485,10 @@ function onTimeframeChange(next: Timeframe): void {
   pointer-events: none;
   border-right-color: transparent;
 }
-/* Keep the chart clear of the column while it is open — instant, so it costs
-   exactly one chart resize per toggle instead of one per animation frame. */
-.main.tools-open :deep(.chart-pane) { margin-left: 50px; }
+/* The drawing toolbar is a pure overlay (like the watchlist drawer): it
+   slides over the chart via transform and NEVER changes the chart's width,
+   so toggling it costs zero chart resizes and nothing shakes. */
+/* (no margin-left push) */
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
    collapsed → tab hugs the screen edge, arrow points right (expand). */
@@ -540,7 +541,7 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
-  .main.tools-open :deep(.chart-pane) { margin-left: 44px; }
+  /* (no margin-left push — toolbar overlays the chart) */
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
      right — chart gets the full width. (The drawing toolbar collapses on
