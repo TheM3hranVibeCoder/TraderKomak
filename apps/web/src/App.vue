@@ -471,27 +471,50 @@ function onTimeframeChange(next: Timeframe): void {
    chart visibly shook for the length of the slide. The chart's space is now
    reclaimed in ONE instant step, so the library resizes once per toggle and
    the slide itself touches no layout. */
-/* Drawing toolbar mirrors the watchlist panel: a flex sibling whose width
-   animates 42px <-> 0, so the chart (flex:1) reflows and the ResizeObserver
-   coalescing turns the per-frame resizes into a few coarse steps + a trailing
-   pass (the same mechanism that makes the watchlist/rail smooth). */
+/* ── Drawing toolbar: overlay slide + instant chart resize ─────────────
+   Professional layout (TradingView-style): the toolbar is a GPU-composited
+   overlay that slides in/out, and the chart resizes in ONE clean step when
+   the toggle happens — never during the slide. Two reasons this is the
+   right call:
+     1. LWC's resize() is a full synchronous re-render. Calling it every
+        frame during a 420ms slide = ~17 re-renders on a software-rendered
+        laptop → the chart visibly shakes / the canvas and its container
+        desync into a visible gap. Coalescing only masks it (fewer, bigger
+        jumps). There is no way to animate LWC's internal canvas size
+        smoothly on a no-GPU machine — the canvas must snap.
+     2. The slide itself is compositor-only (transform), so it stays 60fps
+        regardless of GPU. The chart snaps cleanly once at the start of the
+        toggle; the toolbar then slides into the space that's already free.
+   The chart's space is reclaimed with an INSTANT margin-left (transition:
+   none) so the library resizes exactly once per toggle. */
 .main :deep(.drawing-toolbar) {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 60;
   width: 42px;
   min-width: 42px;
-  flex-shrink: 0;
   overflow: hidden;
-  transition:
-    width 420ms cubic-bezier(0.32, 0.72, 0, 1),
-    min-width 420ms cubic-bezier(0.32, 0.72, 0, 1),
-    border-color 300ms cubic-bezier(0.4, 0, 0.2, 1);
+  transition: transform 320ms cubic-bezier(0.32, 0.72, 0, 1),
+              border-color 300ms cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: transform;
   pointer-events: auto;
-  will-change: width, min-width;
+  transform: translateX(0);
 }
 .main:not(.tools-open) :deep(.drawing-toolbar) {
-  width: 0;
-  min-width: 0;
+  transform: translateX(-100%);
   pointer-events: none;
   border-right-color: transparent;
+}
+/* Reclaim the toolbar's space in a single instant step so the chart resizes
+   exactly once per toggle (no per-frame reflow, no shake on no-GPU laptops). */
+.main .chart-pane {
+  margin-left: 0;
+  transition: none;
+}
+.main.tools-open .chart-pane {
+  margin-left: 42px;
 }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
@@ -514,7 +537,7 @@ function onTimeframeChange(next: Timeframe): void {
   cursor: pointer;
   padding: 0;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
-  transition: left 280ms cubic-bezier(0.32, 0.72, 0, 1), color 150ms;
+  transition: left 320ms cubic-bezier(0.32, 0.72, 0, 1), color 150ms;
 }
 .main:not(.tools-open) .tools-tab { left: 0; }
 .tools-tab:hover { color: var(--text); }
@@ -538,19 +561,20 @@ function onTimeframeChange(next: Timeframe): void {
   cursor: pointer;
   padding: 0;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
-  transition: right 280ms cubic-bezier(0.32, 0.72, 0, 1), color 150ms;
+  transition: right 320ms cubic-bezier(0.32, 0.72, 0, 1), color 150ms;
 }
 .main.rail-open .rail-tab { right: 36px; }
 .rail-tab:hover { color: var(--text); }
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
+  .main.tools-open .chart-pane { margin-left: 36px; }
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
      right — chart gets the full width. (The drawing toolbar collapses on
      every screen size via the rules above.) */
   .right-rail {
-    transition: width 280ms cubic-bezier(0.32, 0.72, 0, 1), min-width 280ms cubic-bezier(0.32, 0.72, 0, 1);
+    transition: width 320ms cubic-bezier(0.32, 0.72, 0, 1), min-width 320ms cubic-bezier(0.32, 0.72, 0, 1);
     overflow: hidden;
   }
   .main:not(.rail-open) .right-rail {
