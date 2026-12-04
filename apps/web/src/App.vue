@@ -471,27 +471,40 @@ function onTimeframeChange(next: Timeframe): void {
    chart visibly shook for the length of the slide. The chart's space is now
    reclaimed in ONE instant step, so the library resizes once per toggle and
    the slide itself touches no layout. */
-/* Drawing toolbar mirrors the watchlist panel: a flex sibling whose width
-   animates 42px <-> 0, so the chart (flex:1) reflows and the ResizeObserver
-   coalescing turns the per-frame resizes into a few coarse steps + a trailing
-   pass (the same mechanism that makes the watchlist/rail smooth). */
+/* Drawing toolbar is an overlay that slides on the compositor (transform only)
+   — animating its WIDTH reflowed the chart on every frame, and every chart
+   resize is a full re-render; on a laptop without a graphics card the chart
+   visibly shook for the length of the slide. The chart's space is reclaimed
+   in ONE instant step (margin-left below), so the library resizes once per
+   toggle and the slide itself touches no layout. */
 .main :deep(.drawing-toolbar) {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 60;
   width: 42px;
   min-width: 42px;
-  flex-shrink: 0;
   overflow: hidden;
-  transition:
-    width 280ms cubic-bezier(0.32, 0.72, 0, 1),
-    min-width 280ms cubic-bezier(0.32, 0.72, 0, 1),
-    border-color 280ms cubic-bezier(0.4, 0, 0.2, 1);
+  transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1),
+              border-color 280ms cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: transform;
   pointer-events: auto;
-  will-change: width, min-width;
+  transform: translateX(0);
 }
 .main:not(.tools-open) :deep(.drawing-toolbar) {
-  width: 0;
-  min-width: 0;
+  transform: translateX(-100%);
   pointer-events: none;
   border-right-color: transparent;
+}
+/* Reclaim the toolbar's space in a single instant step so the chart resizes
+   exactly once per toggle (no per-frame reflow, no shake on no-GPU laptops). */
+.main .chart-pane {
+  margin-left: 0;
+  transition: none;
+}
+.main.tools-open .chart-pane {
+  margin-left: 42px;
 }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
@@ -545,6 +558,7 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
+  .main.tools-open .chart-pane { margin-left: 36px; }
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
      right — chart gets the full width. (The drawing toolbar collapses on
