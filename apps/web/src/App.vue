@@ -481,9 +481,9 @@ function onTimeframeChange(next: Timeframe): void {
   flex-shrink: 0;
   overflow: hidden;
   transition:
-    width 420ms cubic-bezier(0.32, 0.72, 0, 1),
-    min-width 420ms cubic-bezier(0.32, 0.72, 0, 1),
-    border-color 300ms cubic-bezier(0.4, 0, 0.2, 1);
+    width 280ms cubic-bezier(0.32, 0.72, 0, 1),
+    min-width 280ms cubic-bezier(0.32, 0.72, 0, 1),
+    border-color 280ms cubic-bezier(0.4, 0, 0.2, 1);
   pointer-events: auto;
   will-change: width, min-width;
 }
