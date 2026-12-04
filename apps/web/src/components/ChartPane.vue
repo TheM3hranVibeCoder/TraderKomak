@@ -4660,13 +4660,17 @@ const buildPolyPixel = (
 function recalcFrame(): void {
   recalcRaf = 0;
   updateBadgePosition();
-  // During a pan, projection is handled synchronously by the visible-range
-  // callback (which LWC fires during its own render with final coords),
-  // so re-projecting here too would just duplicate work on weak hardware.
-  // Demo lines are NOT in a shifted layer, so they keep re-projecting
-  // every frame — they're a handful of y-only projections, cheap.
-  if (!pointerHeld) recalcRectsNow();
-  else if (demo.active) rebuildDemoLines();
+  // While a drag-pan shift is active the overlays are carried by the
+  // compositor translate, so re-projecting here would fight it. With the
+  // fast path disabled, re-project every frame so drawings stay glued to
+  // the canvas render instead of trailing it — including during price-scale
+  // drags, where the visible-range callback may not fire. Demo lines are
+  // re-projected every frame regardless (cheap, y-only).
+  if (panShiftActive) {
+    if (demo.active) rebuildDemoLines();
+  } else {
+    recalcRectsNow();
+  }
   // After a fresh load the chart layout (time/price scales) may not be
   // settled when the first re-projection runs — some drawings then fail to
   // project (null coordinates) and would only render on the NEXT unrelated
