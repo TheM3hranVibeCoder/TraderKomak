@@ -1677,9 +1677,12 @@ function scheduleChartRebuild(): void {
   chartRebuildQueued = true;
   queueMicrotask(() => {
     chartRebuildQueued = false;
+    // Stamp before rebuildChart() runs so a crash inside the rebuild (which
+    // re-enters scheduleChartRebuild via safeCommit/onChartCrash) is blocked
+    // by the 150 ms guard instead of queueing another microtask in a loop.
+    lastRebuildAt = performance.now();
     try {
       rebuildChart();
-      lastRebuildAt = performance.now();
       // Reset the budget only after the rebuilt chart stayed stable a beat
       setTimeout(() => {
         chartCrashCount = 0;

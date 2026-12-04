@@ -788,7 +788,7 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     const n = barTimes.length;
     const barSec = barSeconds();
     const lastT = barTimes[n - 1]!;
-    if (time >= lastT) return fullTimeToLogical(time) ?? n - 1 + (time - lastT) / barSec;
+    if (time >= lastT) return n - 1 + (time - lastT) / barSec;
     let lo = 0;
     let hi = n - 1;
     let i = 0;
