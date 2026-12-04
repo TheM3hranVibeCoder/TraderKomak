@@ -523,6 +523,14 @@ function onTimeframeChange(next: Timeframe): void {
   /* toolbar width + the chart's own 8px gutter */
   margin-left: 50px;
 }
+/* Machines that cannot re-render the chart within one frame (phones, whose
+   canvas is rasterised at 3× device pixels, and software-rendered laptops —
+   see the edge-glide probe in ChartPane) snap the chart edge in a single
+   step instead: one library re-render, and the candles never chase the
+   sliding edge. The toolbar itself still glides on the compositor. */
+.no-edge-glide .chart-pane {
+  transition: none;
+}
 
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);

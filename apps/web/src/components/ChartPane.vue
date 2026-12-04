@@ -1598,6 +1598,81 @@ let resizeTimer: number | null = null;
 /** The size the last applied resize landed on — the settle pass compares. */
 let lastAppliedW = 0;
 let lastAppliedH = 0;
+/* ── Can this machine glide the chart edge? ───────────────────────────
+ * The rail toggle can move the chart's left edge over the 320ms slide, and
+ * the chart is resized on every frame of it. That is only "smooth" while the
+ * machine can re-render the chart within one frame. Phones (canvas rasterised
+ * at 3× device pixels) and software-rendered laptops cannot: their candles
+ * then chase the edge a couple of frames behind, which reads as shaking.
+ * There the edge snaps in ONE step (a single library re-render) while the
+ * toolbar itself still slides on the compositor. The capability is measured
+ * (see probeEdgeGlide) and re-checked live from the frame pace during real
+ * toggles; the class flips the CSS transition in App.vue. */
+let edgeGlide = !window.matchMedia("(pointer: coarse)").matches;
+function setEdgeGlide(next: boolean): void {
+  if (edgeGlide === next) return;
+  edgeGlide = next;
+  document.documentElement.classList.toggle("no-edge-glide", !next);
+}
+document.documentElement.classList.toggle("no-edge-glide", !edgeGlide);
+/** One-shot probe: time the frames around a 2px resize while idle. One
+ *  library re-render that spills past ~2 frames means a per-frame resize
+ *  would trail the slide — snap instead. Runs once the chart has settled. */
+function probeEdgeGlide(): void {
+  if (!edgeGlide || !adapter || !containerRef.value) return;
+  if (document.visibilityState !== "visible") return;
+  const el = containerRef.value;
+  const w = el.clientWidth;
+  const h = el.clientHeight;
+  if (w < 320 || h < 200) return;
+  const base: number[] = [];
+  const peak: number[] = [];
+  let last = performance.now();
+  let phase = 0;
+  const tick = (): void => {
+    if (!adapter) return;
+    const now = performance.now();
+    const gap = now - last;
+    last = now;
+    if (phase === 0) {
+      base.push(gap);
+      if (base.length < 3) { requestAnimationFrame(tick); return; }
+      phase = 1;
+      applyChartResize(w - 2, h);
+      requestAnimationFrame(tick);
+      return;
+    }
+    peak.push(gap);
+    if (peak.length < 3) { requestAnimationFrame(tick); return; }
+    // Restore to the CURRENT size — the user may have toggled mid-probe.
+    const lane = containerRef.value;
+    if (lane) applyChartResize(lane.clientWidth, lane.clientHeight);
+    const fastest = Math.min(...base);
+    const worst = Math.max(...peak);
+    // >~1.9 frames and slower than a 38fps frame: not glide-capable.
+    if (worst > Math.max(26, fastest * 1.9)) setEdgeGlide(false);
+  };
+  requestAnimationFrame(tick);
+}
+let edgeProbeTimer: number | null = null;
+/** Live check: during any resize burst the observer ticks once per frame;
+ *  if the median gap between them is well past a frame, the machine is
+ *  dropping frames while resizing — stop gliding for this session. */
+let edgeTickAt = 0;
+let edgeTickGaps: number[] = [];
+const edgeBootAt = performance.now();
+function noteEdgeTickGap(now: number): void {
+  if (!edgeGlide) return;
+  // The opening seconds (history load, first layout) are not representative.
+  if (now - edgeBootAt < 3000) return;
+  if (edgeTickAt > 0 && now - edgeTickAt < 150) edgeTickGaps.push(now - edgeTickAt);
+  else edgeTickGaps = [];
+  edgeTickAt = now;
+  if (edgeTickGaps.length < 6) return;
+  const sorted = [...edgeTickGaps].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] ?? 0;
+  if (median > 30) setEdgeGlide(false);
+}
 /** Commits deferred out of an in-flight resize, in arrival order. */
 let chartResizeFlush: (() => void)[] = [];
 /** Run a chart data commit now, or right after the in-flight resize lands. */
@@ -7126,6 +7201,7 @@ onMounted(async () => {
     const { clientWidth, clientHeight } = el;
     if (clientWidth === 0 || clientHeight === 0) return; // hidden mid-layout
     if (clientWidth === lastAppliedW && clientHeight === lastAppliedH) return;
+    noteEdgeTickGap(performance.now());
     // One observer tick == one frame of whatever moved this box (a panel
     // width transition, a rail collapse, fullscreen). Resize on every tick:
     // the chart redraws at the new size on the next frame, so the candles,
@@ -7151,12 +7227,21 @@ onMounted(async () => {
   // every resize (fullscreen, panel toggles, orientation) as well.
   window.addEventListener("resize", updatePaneRect);
   updatePaneRect();
+  // Wait for the first data load + layout to settle before timing a render.
+  edgeProbeTimer = window.setTimeout(() => {
+    edgeProbeTimer = null;
+    probeEdgeGlide();
+  }, 2500);
 });
 
 onBeforeUnmount(() => {
   if (resizeTimer !== null) {
     clearTimeout(resizeTimer);
     resizeTimer = null;
+  }
+  if (edgeProbeTimer !== null) {
+    clearTimeout(edgeProbeTimer);
+    edgeProbeTimer = null;
   }
   document.removeEventListener("pointerdown", indSettingsOutside, true);
   // A VP anchor drag can't survive unmount — drop its listeners frozen.
