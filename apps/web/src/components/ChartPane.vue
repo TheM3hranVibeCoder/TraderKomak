@@ -1596,6 +1596,9 @@ let chartResizeFlush: (() => void) | null = null;
 const RESIZE_STEP_MS = 70;
 let lastChartResizeAt = 0;
 let resizeTimer: number | null = null;
+/** Last observed viewport-left of the chart box — a change means the pane
+ *  was re-laid-out discretely (rail/fullscreen snap) rather than animated. */
+let lastContainerLeft: number | null = null;
 /** Run a chart data commit now, or right after the in-flight resize lands. */
 function commitWhenStable(fn: () => void): void {
   if (chartResizeInFlight) {
@@ -7118,12 +7121,27 @@ onMounted(async () => {
     if (!containerRef.value || !adapter) return;
     const { clientWidth, clientHeight } = containerRef.value;
     if (clientWidth === 0 || clientHeight === 0) return; // hidden mid-layout
+    // A left-edge shift means a DISCRETE layout snap (the drawing rail
+    // reserving/releasing its 42px, fullscreen), not an animated column
+    // squeezing one edge frame by frame. Those must resize on this very
+    // observer tick: deferring them makes the chart pop a beat after the
+    // toolbar has already moved. The RTL-safe right-anchored host (see
+    // `.tv-lightweight-charts` below) keeps the scale still in the frame
+    // the library's own async resize spends a beat behind.
+    const left = containerRef.value.getBoundingClientRect().left;
+    const snapped = lastContainerLeft !== null && Math.abs(left - lastContainerLeft) > 0.5;
+    lastContainerLeft = left;
     // An animated sibling column reflows this pane on EVERY frame, so
     // coalesce the burst: resize at most once per RESIZE_STEP_MS (a few
     // coarse steps instead of ~17 full chart re-renders) and always land the
     // settled size with a trailing pass once the slide stops.
-    const wait = lastChartResizeAt + RESIZE_STEP_MS - performance.now();
+    const wait = snapped ? 0 : lastChartResizeAt + RESIZE_STEP_MS - performance.now();
     if (wait <= 0) {
+      // A discrete snap should not also land a queued trailing pass later.
+      if (resizeTimer !== null) {
+        clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
       lastChartResizeAt = performance.now();
       applyChartResize(clientWidth, clientHeight);
     } else if (resizeTimer === null) {
@@ -9030,6 +9048,27 @@ onBeforeUnmount(() => {
      and fires pointercancel mid-gesture — drawings never land and axis drags
      die instantly. `none` keeps every gesture inside the chart handlers. */
   touch-action: none;
+}
+/* Pin the library's host to the RIGHT edge of the chart box.
+ *
+ * Why: `chart.resize()` applies the new canvas/table geometry one frame
+ * AFTER the container has already re-laid-out (Lightweight Charts schedules
+ * its own rAF). The tools rail reserves 42px on the LEFT of this pane, so
+ * the pane's right edge never moves between open/closed — but a left-pinned
+ * host (the default) carried the whole stale canvas 42px to the right for
+ * that one frame, shoving the price scale out and snapping it back: the
+ * "price axis shakes for a moment" on every rail toggle.
+ *
+ * Right-pinned, the host's right edge (where the price scale paints) stays
+ * glued to the pane's right edge in every frame; the stale overflow simply
+ * falls off the left side, under the toolbar that is sliding over it. Once
+ * the library's resize lands, the host grows leftward into the reclaimed
+ * space — the price scale never moves. */
+.chart-container > :deep(.tv-lightweight-charts) {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: auto;
 }
 .chart-symbol-label {
   position: absolute;
