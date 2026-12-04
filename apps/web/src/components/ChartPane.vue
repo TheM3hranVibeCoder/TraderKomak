@@ -6435,17 +6435,15 @@ onMounted(async () => {
     // a deferred (next-frame) projection made overlays visibly detach
     // from the chart while panning.
     updateBadgePosition();
-    // Drag-pan fast path: shift the overlay layers by the exact pixel
-    // delta instead of re-projecting every drawing (see the pan-shift
-    // block) — keeps them pixel-locked with the candles even on machines
-    // where a full overlay re-raster can't keep up. Everything else (zoom,
-    // price-scale refit, pan end, replay) re-projects fully.
-    if (range && pointerHeld && !replay.active && tryPanShift()) {
-      // overlays moved by the compositor; children stale by exactly the shift
-    } else {
-      clearPanShift();
-      recalcRectsNow();
-    }
+    // Always re-project synchronously: LWC fires this callback during its
+    // own render with the final coordinates, so updating the overlay DOM
+    // here lands in the SAME paint as the moved candles. The previous
+    // drag-pan fast path (tryPanShift) translated drawings by a compositor
+    // delta that could drift from the candles during fast pans (rigidity
+    // check + rAF-deferred canvas repaint), which made drawings visibly
+    // slide off their anchors when panning quickly. Correctness > speed.
+    clearPanShift();
+    recalcRectsNow();
     if (!range) return;
     if (lazyThrottled) return;
     if (range.from > 15) return;
