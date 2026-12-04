@@ -507,17 +507,15 @@ function onTimeframeChange(next: Timeframe): void {
   pointer-events: none;
   border-right-color: transparent;
 }
-/* The chart resizes in ONE clean snap when the toolbar toggles: margin-left
-   jumps instantly (transition:none) so LWC re-renders exactly once — not on
-   every animation frame. This gives a real resize (chart narrows from the
-   left, price scale stays at the right edge) without the continuous shake of
-   an animated resize. The toolbar still slides via GPU transform. */
-.main .chart-pane {
-  margin-left: 0;
-  transition: none;
-}
+/* NO LWC resize on toggle: LWC re-renders its whole canvas (incl. the price
+   scale) on every resize, which is what made the price scale shift left for
+   ~1s and the chart shake. The toolbar is a GPU-composited overlay that
+   slides in over the chart's left edge; the chart keeps its full width so
+   LWC never re-renders and the price scale stays rock solid. This is the
+   TradingView pattern for a floating left toolbar. */
+.main .chart-pane,
 .main.tools-open .chart-pane {
-  margin-left: 42px;
+  margin-left: 0;
 }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
@@ -571,7 +569,7 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
-  .main.tools-open .chart-pane { margin-left: 36px; }
+
 
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
