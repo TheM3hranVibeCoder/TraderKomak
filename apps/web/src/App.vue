@@ -45,20 +45,6 @@ const TOOLS_KEY = "tk-tools-open";
 // Default OPEN on desktop (the toolbar has always been visible there);
 // phones still start collapsed via onResize() below.
 const toolsOpen = ref(localStorage.getItem(TOOLS_KEY) !== "0");
-/** Masks LWC's resize re-render with a brief fade so the price scale
- *  doesn't visibly shift/shake. */
-const chartResizing = ref(false);
-function toggleTools(): void {
-  chartResizing.value = true;
-  toolsOpen.value = !toolsOpen.value;
-  // The resize (ResizeObserver) fires on the next microtask/layout pass;
-  // wait two frames so the re-render completes while invisible, then fade in.
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      setTimeout(() => { chartResizing.value = false; }, 60);
-    });
-  });
-}
 const railOpen = ref(
   localStorage.getItem(RAIL_KEY) === "1" ||
   chat.open || watchlist.isOpen || news.open
@@ -372,7 +358,7 @@ function onTimeframeChange(next: Timeframe): void {
         type="button"
         :aria-label="toolsOpen ? 'Hide drawing tools' : 'Show drawing tools'"
         :title="toolsOpen ? 'Hide drawing tools' : 'Show drawing tools'"
-        @click="toggleTools()"
+        @click="toolsOpen = !toolsOpen"
       >
         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path :d="toolsOpen ? 'M14 6l-6 6 6 6' : 'M10 6l6 6-6 6'" />
@@ -392,7 +378,7 @@ function onTimeframeChange(next: Timeframe): void {
         </svg>
       </button>
       <DrawingToolbar />
-      <ChartPane :class="{ 'chart-resizing': chartResizing }" :candles="market.candles" :is-loading="market.isLoading" :error="market.error" :instrument="market.instrument" />
+      <ChartPane :candles="market.candles" :is-loading="market.isLoading" :error="market.error" :instrument="market.instrument" />
       <WatchlistPanel />
       <ChatPanel />
       <NewsPanel />
@@ -521,25 +507,17 @@ function onTimeframeChange(next: Timeframe): void {
   pointer-events: none;
   border-right-color: transparent;
 }
-/* The chart resizes in ONE clean snap (margin-left jumps instantly,
-   transition:none) so LWC re-renders exactly once per toggle. The re-render
-   is masked by a brief opacity fade on .chart-pane (see .chart-resizing)
-   so the price scale never visibly shifts or shakes. */
-.main .chart-pane {
-  margin-left: 0;
-  /* margin-left deliberately NOT in the transition list → instant snap */
-}
+/* NO LWC resize: any resize re-renders LWC (incl. price scale) which takes
+   ~1s on no-GPU laptops and shakes the whole chart. The toolbar is a
+   GPU-composited overlay that slides in over the chart's left edge; the
+   chart keeps its full width so LWC never re-renders, the price scale
+   stays rock solid, and there is no shake or flash. When closed, the full
+   chart is visible again (more space). This is the TradingView pattern. */
+.main .chart-pane,
 .main.tools-open .chart-pane {
-  margin-left: 42px;
+  margin-left: 0;
 }
-/* Mask LWC's resize re-render: hide the chart's contents (canvases +
-   overlays) while it resizes so the price scale doesn't visibly shift or
-   shake. The .chart-pane keeps its own background, so there is no white
-   flash — just a brief moment of the chart background, then the freshly
-   re-rendered chart. */
-.chart-pane.chart-resizing > * {
-  visibility: hidden;
-}
+
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
    collapsed → tab hugs the screen edge, arrow points right (expand). */
@@ -592,7 +570,6 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
-  .main.tools-open .chart-pane { margin-left: 36px; }
 
 
 
