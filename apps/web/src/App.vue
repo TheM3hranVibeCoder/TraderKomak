@@ -507,15 +507,21 @@ function onTimeframeChange(next: Timeframe): void {
   pointer-events: none;
   border-right-color: transparent;
 }
-/* NO LWC resize: any resize re-renders LWC (incl. price scale) which takes
-   ~1s on no-GPU laptops and shakes the whole chart. The toolbar is a
-   GPU-composited overlay that slides in over the chart's left edge; the
-   chart keeps its full width so LWC never re-renders, the price scale
-   stays rock solid, and there is no shake or flash. When closed, the full
-   chart is visible again (more space). This is the TradingView pattern. */
-.main .chart-pane,
-.main.tools-open .chart-pane {
+/* NO LWC resize during the slide: any resize re-renders LWC (incl. price
+   scale) which takes ~1s on no-GPU laptops and shakes the whole chart. The
+   toolbar itself is a GPU-composited overlay that slides in/out over the
+   chart's left edge; the chart's space is reclaimed in ONE instant step
+   (margin, no transition) so the library resizes exactly once per toggle —
+   the slide never touches layout and the chart never shakes. The chart now
+   genuinely widens when the rail is collapsed (TradingView layout). */
+.main .chart-pane {
   margin-left: 0;
+  /* Never animate this: a per-frame width change re-renders LWC every frame. */
+  transition: none;
+}
+.main.tools-open .chart-pane {
+  /* toolbar width + the chart's own 8px gutter, applied in one snap */
+  margin-left: 50px;
 }
 
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
@@ -570,6 +576,8 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
+  /* phone rail is 36px wide + the chart's 8px gutter */
+  .main.tools-open .chart-pane { margin-left: 44px; }
 
 
 
