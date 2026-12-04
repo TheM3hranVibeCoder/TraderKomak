@@ -471,29 +471,28 @@ function onTimeframeChange(next: Timeframe): void {
    chart visibly shook for the length of the slide. The chart's space is now
    reclaimed in ONE instant step, so the library resizes once per toggle and
    the slide itself touches no layout. */
+/* Drawing toolbar mirrors the watchlist panel: a flex sibling whose width
+   animates 42px <-> 0, so the chart (flex:1) reflows and the ResizeObserver
+   coalescing turns the per-frame resizes into a few coarse steps + a trailing
+   pass (the same mechanism that makes the watchlist/rail smooth). */
 .main :deep(.drawing-toolbar) {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  z-index: 60;
-  transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1);
-  will-change: transform;
+  width: 42px;
+  min-width: 42px;
+  flex-shrink: 0;
+  overflow: hidden;
+  transition:
+    width 420ms cubic-bezier(0.32, 0.72, 0, 1),
+    min-width 420ms cubic-bezier(0.32, 0.72, 0, 1),
+    border-color 300ms cubic-bezier(0.4, 0, 0.2, 1);
+  pointer-events: auto;
+  will-change: width, min-width;
 }
 .main:not(.tools-open) :deep(.drawing-toolbar) {
-  transform: translateX(-100%);
+  width: 0;
+  min-width: 0;
   pointer-events: none;
   border-right-color: transparent;
 }
-/* The drawing toolbar slides over the chart via transform (smooth,
-   compositor-only), while the chart's left margin animates in the same
-   280ms window so it makes room. The ResizeObserver coalesces the per-frame
-   chart resizes into a few coarse steps + a trailing pass, so nothing shakes
-   (this is the same mechanism the phone right-side rail uses). */
-.main :deep(.chart-pane) {
-  transition: margin-left 280ms cubic-bezier(0.32, 0.72, 0, 1);
-}
-.main.tools-open :deep(.chart-pane) { margin-left: 50px; }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
    collapsed → tab hugs the screen edge, arrow points right (expand). */
@@ -546,8 +545,6 @@ function onTimeframeChange(next: Timeframe): void {
 @media (max-width: 640px) {
   .tools-tab { left: 36px; }
   .main:not(.tools-open) .tools-tab { left: 0; }
-  .main :deep(.chart-pane) { transition: margin-left 280ms cubic-bezier(0.32, 0.72, 0, 1); }
-  .main.tools-open :deep(.chart-pane) { margin-left: 44px; }
 
   /* Collapse columns: the watchlist/chat/news rail slides away to the
      right — chart gets the full width. (The drawing toolbar collapses on
