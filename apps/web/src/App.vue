@@ -532,14 +532,13 @@ function onTimeframeChange(next: Timeframe): void {
 .main.tools-open .chart-pane {
   margin-left: 42px;
 }
-/* Mask LWC's resize re-render: fade the chart out while it resizes so the
-   price scale doesn't visibly shift/shake, then fade back in. */
-.chart-pane {
-  transition: opacity 140ms ease, background 500ms cubic-bezier(0.4, 0, 0.2, 1), background-color 500ms ease;
-}
-.chart-pane.chart-resizing {
-  opacity: 0;
-  transition: none;
+/* Mask LWC's resize re-render: hide the chart's contents (canvases +
+   overlays) while it resizes so the price scale doesn't visibly shift or
+   shake. The .chart-pane keeps its own background, so there is no white
+   flash — just a brief moment of the chart background, then the freshly
+   re-rendered chart. */
+.chart-pane.chart-resizing > * {
+  visibility: hidden;
 }
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
