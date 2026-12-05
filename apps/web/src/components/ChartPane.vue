@@ -1642,6 +1642,10 @@ let slideStartedAt = 0;
 /** The size the last applied resize landed on — the settle pass compares. */
 let lastAppliedW = 0;
 let lastAppliedH = 0;
+/** When the chart was last re-laid out. A panel/rail slide re-fits the price
+ *  scale on the new width, so replay's blank-chart guard must not refit in
+ *  that window: a sidebar resize must never move the price scale. */
+let lastChartResizeAt = 0;
 /** Last pane size seen by the observer (differs from the canvas size while a
  *  slide crops/reveals a canvas of another width). */
 let paneW = 0;
@@ -1678,6 +1682,7 @@ function applyChartResize(width: number, height: number): void {
   // and blanks the candles until reload.
   chartResizeInFlight = true;
   adapter.resize(width, height);
+  lastChartResizeAt = performance.now();
   lastAppliedW = width;
   lastAppliedH = height;
   updateSlideOffset();
@@ -6572,6 +6577,11 @@ onMounted(async () => {
     clearPanShift();
     recalcRectsNow();
     if (!range) return;
+    // Replay freezes the price scale; a pan/zoom/lazy-load into another price
+    // regime must refit it or the candles sit outside the pinned range and
+    // the pane looks blank. A step or a resize keeps the visible bars, so
+    // this never moves a frozen scale on its own.
+    if (replay.active && performance.now() - lastChartResizeAt > 400) adapter?.refitPriceToVisible();
     if (lazyThrottled) return;
     if (range.from > 15) return;
     if (market.isLoading || market.isLoadingMore || !market.hasMore) return;
@@ -6589,6 +6599,9 @@ onMounted(async () => {
   dataCb = () => {
     updateBadgePosition();
     updateAxisSizes();
+    // A full commit can replace the visible candles in place (TF switch,
+    // replay cut, lazy-load) without the logical range moving.
+    if (replay.active && performance.now() - lastChartResizeAt > 400) adapter?.refitPriceToVisible();
     // Coalesced through recalcRects' rAF. NOTE: no settle-deadline
     // extension here — routine tail ticks must not keep the per-frame
     // settle loop alive; only full history commits extend it (a

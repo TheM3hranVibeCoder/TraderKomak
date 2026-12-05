@@ -70,6 +70,13 @@ export interface ChartAdapter {
   /** End-of-slide check: keep the pinned range unless the (now wider) view
    *  revealed bars outside it, in which case grow it to fit them. */
   settlePriceScale(): void;
+  /** Replay only: the price scale is frozen, so panning / zooming / lazy-loading
+   *  into a different price regime left every candle outside the pinned range —
+   *  the chart drew an empty grid (looked blank) until reload. Refit the range
+   *  to the strictly visible bars, but ONLY when they no longer fit: stepping
+   *  or a panel slide keeps the visible bars unchanged, so a frozen scale still
+   *  never moves. */
+  refitPriceToVisible(): void;
   /** Invert the price scale (TradingView Ctrl+I): high prices at the
    *  bottom. Price<->pixel conversion follows, so candles, indicators,
    *  drawings and every overlay stay attached. */
@@ -287,6 +294,8 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
   let priceAnimRaf: number | null = null;
   let priceAnimating = false;
   let holdEndQueued = false;
+  /** Microtask of a pending replay price refit (see refitPriceToVisible). */
+  let replayRefitQueued = false;
 
   function cancelPriceAnim(): void {
     if (priceAnimRaf !== null) {
@@ -1263,6 +1272,27 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
       glidePriceHoldTo({
         from: Math.min(from.from, rest.from),
         to: Math.max(from.to, rest.to),
+      });
+    },
+
+    refitPriceToVisible(): void {
+      if (dead || replayRefitQueued || priceAnimating) return;
+      // The visible-range subscription fires inside LWC's own render pass, so
+      // a scale change must land after it (same reason scheduleEndPriceHold
+      // defers). Coalesces the many pan/zoom/data notifications per frame.
+      replayRefitQueued = true;
+      queueMicrotask(() => {
+        replayRefitQueued = false;
+        if (dead || priceAnimating) return;
+        const rest = restingPriceRange();
+        if (!rest) return;
+        const ps = chart.priceScale("right");
+        const cur = ps.getVisibleRange();
+        if (cur) {
+          const pad = Math.max(Math.abs(cur.to - cur.from), 1e-9) * 0.02;
+          if (rest.from >= cur.from - pad && rest.to <= cur.to + pad) return;
+        }
+        ps.setVisibleRange(rest);
       });
     },
 
