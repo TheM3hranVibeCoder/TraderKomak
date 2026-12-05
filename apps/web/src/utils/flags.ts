@@ -144,6 +144,8 @@ export function currencyFlagUrl(currency: string): string | null {
     // Stablecoins the SVG set predates or never had (vendored from CoinCap).
     BUSD: "busd",
     FDUSD: "fdusd",
+    // Gram (Binance GRAMUSDT) — recent listing CoinCap carries.
+    GRAM: "gram",
   };
   if (coincap[currency]) {
     return `/icons/coins/${coincap[currency]}.png`;

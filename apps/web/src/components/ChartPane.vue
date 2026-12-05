@@ -2169,15 +2169,18 @@ watch(
   }
 );
 
-function flagFor(currency: string): { type: "flag" | "icon"; value: string } {
+/** `img` values are URLs (flag, vendored logo, generated coin SVG) and must
+ *  render as <img>; only true emoji fall back to text. Mixing the two in one
+ *  "icon" bucket printed a generated coin's data-URI as a giant label. */
+function flagFor(currency: string): { type: "img" | "emoji"; value: string } {
   const flag = currencyFlagUrl(currency);
-  if (flag) return { type: "flag", value: flag };
+  if (flag) return { type: "img", value: flag };
   const icon = commodityIcon(currency);
-  if (icon) return { type: "icon", value: icon };
+  if (icon) return { type: "emoji", value: icon };
   // Unmapped crypto (a freshly added catalog symbol): generated coin mark
   const coin = generatedCoinIcon(currency);
-  if (coin) return { type: "icon", value: coin };
-  return { type: "icon", value: "◈" };
+  if (coin) return { type: "img", value: coin };
+  return { type: "emoji", value: "◈" };
 }
 
 /* ── Atomic multi-series commit ────────────────────────────────────────
@@ -7411,7 +7414,7 @@ onBeforeUnmount(() => {
     <div v-if="instrument" class="chart-symbol-label">
       <span class="label-text" :style="{ color: autoInkColor }">
         <template v-for="(part, idx) in symbolParts(instrument)" :key="part">
-          <img v-if="flagFor(part).type === 'flag'" :src="flagFor(part).value" :alt="part" class="flag-img" />
+          <img v-if="flagFor(part).type === 'img'" :src="flagFor(part).value" :alt="part" class="flag-img" />
           <span v-else class="flag-emoji">{{ flagFor(part).value }}</span>
           {{ part }}
           <span v-if="idx === 0 && symbolParts(instrument).length > 1"> / </span>

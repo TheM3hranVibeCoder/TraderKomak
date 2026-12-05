@@ -105,6 +105,8 @@ export const SUPPORTED_BINANCE = [
   "EGLDUSDT",
   "CRVUSDT",
   "NEOUSDT",
+  // recent listings
+  "GRAMUSDT",
 ] as const;
 
 /** Dukascopy bank datafeed symbols (free public data, UTC-based).

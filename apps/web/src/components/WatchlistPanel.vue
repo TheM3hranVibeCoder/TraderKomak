@@ -7,7 +7,7 @@ import { DirectWatchTicks } from "@/services/directWatchTicks";
 import { WatchWsClient } from "@/services/watchWs";
 import { fetchCandles } from "@/services/api";
 import { ctraderDirect, ctraderDirectConfigured } from "@/services/ctraderDirect";
-import { currencyFlagUrl, commodityIcon, symbolParts } from "@/utils/flags";
+import { currencyFlagUrl, commodityIcon, generatedCoinIcon, symbolParts } from "@/utils/flags";
 
 const watchlist = useWatchlistStore();
 const market = useMarketStore();
@@ -58,12 +58,16 @@ function onSearchEnter() {
   search.value = "";
 }
 
-function flagFor(currency: string): { type: "flag" | "icon"; value: string } {
+/** `img` values are URLs and render as <img>; only emoji fall back to text. */
+function flagFor(currency: string): { type: "img" | "emoji"; value: string } {
   const flag = currencyFlagUrl(currency);
-  if (flag) return { type: "flag", value: flag };
+  if (flag) return { type: "img", value: flag };
   const icon = commodityIcon(currency);
-  if (icon) return { type: "icon", value: icon };
-  return { type: "icon", value: "◈" };
+  if (icon) return { type: "emoji", value: icon };
+  // Unmapped crypto (e.g. a fresh Binance listing): generated coin mark
+  const coin = generatedCoinIcon(currency);
+  if (coin) return { type: "img", value: coin };
+  return { type: "emoji", value: "◈" };
 }
 
 /* ── Live pointer-based drag reordering ─────────────────────────────── */
@@ -482,7 +486,7 @@ onBeforeUnmount(() => {
           <div class="watch-left">
             <span class="watch-symbol">
               <template v-for="(part, idx) in symbolParts(inst)" :key="part">
-                <img v-if="flagFor(part).type === 'flag'" :src="flagFor(part).value" :alt="part" class="flag-img" draggable="false" />
+                <img v-if="flagFor(part).type === 'img'" :src="flagFor(part).value" :alt="part" class="flag-img" draggable="false" />
                 <span v-else class="flag-emoji">{{ flagFor(part).value }}</span>
                 {{ part }}
                 <span v-if="idx === 0 && symbolParts(inst).length > 1"> / </span>

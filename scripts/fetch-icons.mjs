@@ -35,7 +35,7 @@ const SPOTHQ = [
 const COINCAP = [
   "shib", "pepe", "near", "apt", "arb", "op", "inj", "sui", "sei", "tia", "hbar", "axs",
   "gala", "ena", "wif", "bonk", "floki", "jup", "pyth", "wld", "rune", "fet", "ldo", "ton",
-  "cake", "imx", "flow", "pol", "egld", "busd", "fdusd",
+  "cake", "imx", "flow", "pol", "egld", "busd", "fdusd", "gram",
 ];
 
 const jobs = [
