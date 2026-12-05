@@ -508,9 +508,10 @@ function onTimeframeChange(next: Timeframe): void {
   border-right-color: transparent;
 }
 /* The chart's left edge glides in lock-step with the toolbar (same 320ms
-   curve). On machines that clear the glide gate in ChartPane the chart is
-   resized on every frame of that glide; everywhere else `no-edge-glide`
-   removes this transition so the edge — and the chart — land in one step. */
+   curve). The chart is NOT re-rendered during the glide: its canvas stays
+   right-pinned and wider than the pane, so the pane simply crops/reveals it
+   (see the ResizeObserver in ChartPane), and one pixel-identical re-render
+   lands when the slide settles. */
 .main .chart-pane {
   margin-left: 0;
   transition: margin-left 320ms cubic-bezier(0.32, 0.72, 0, 1);
@@ -518,13 +519,6 @@ function onTimeframeChange(next: Timeframe): void {
 .main.tools-open .chart-pane {
   /* toolbar width + the chart's own 8px gutter */
   margin-left: 50px;
-}
-/* Snap mode (see ChartPane's glide gate): the chart's box changes in a single
-   layout step, so the library re-renders once per toggle instead of ~20 times
-   — no trailing candles, no ghosting, on any hardware. The toolbar itself
-   still glides on the compositor. */
-.no-edge-glide .chart-pane {
-  transition: none;
 }
 
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
@@ -595,10 +589,6 @@ function onTimeframeChange(next: Timeframe): void {
     width: 0;
     min-width: 0;
     border-left-color: transparent;
-  }
-  /* Snap mode: the rail's slot changes in one step (one chart resize). */
-  .no-edge-glide .right-rail {
-    transition: none;
   }
 }
 /* ── Fullscreen chart mode ─────────────────────────────────────────────── */

@@ -1145,14 +1145,6 @@ onBeforeUnmount(() => {
   box-shadow: 0 1px 6px rgba(239, 68, 68, 0.45);
 }
 
-/* Snap mode (see ChartPane's glide gate): one layout step per toggle, one
-   chart resize — no per-frame candle chase on machines that cannot keep up. */
-@media (min-width: 769px) {
-  :global(.no-edge-glide .chat-panel) {
-    transition: none;
-  }
-}
-
 /* Phones: overlay like the watchlist */
 @media (max-width: 768px) {
 /* Phone: slide with transform (GPU) instead of animating width —
