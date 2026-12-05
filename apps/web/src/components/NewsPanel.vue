@@ -375,6 +375,13 @@ onMounted(() => {
   border-color: var(--accent);
   color: var(--accent);
 }
+/* Snap mode (see ChartPane's glide gate): one layout step per toggle, one
+   chart resize — no per-frame candle chase on machines that cannot keep up. */
+@media (min-width: 769px) {
+  :global(.no-edge-glide .news-panel) {
+    transition: none;
+  }
+}
 @media (max-width: 768px) {
 /* Phone: slide with transform (GPU) instead of animating width —
      animating width + backdrop-filter repaints every frame (laggy). */

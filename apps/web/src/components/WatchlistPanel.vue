@@ -865,6 +865,15 @@ onBeforeUnmount(() => {
   border-color: rgba(239, 83, 80, 0.2);
 }
 
+/* Snap mode (see ChartPane's glide gate): on a machine that cannot re-render
+   the chart inside one frame, the panel's slot changes in a single layout
+   step, so the chart resizes exactly once per toggle instead of chasing the
+   edge (and re-blurring the backdrop) frame by frame. */
+@media (min-width: 769px) {
+  :global(.no-edge-glide .watchlist) {
+    transition: none;
+  }
+}
 /* Phones/tablets: the 320px panel would crush the chart — open it as an
    overlay anchored to the rail instead of shrinking the chart column */
 @media (max-width: 768px) {

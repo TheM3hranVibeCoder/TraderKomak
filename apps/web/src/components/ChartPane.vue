@@ -1598,66 +1598,143 @@ let resizeTimer: number | null = null;
 /** The size the last applied resize landed on — the settle pass compares. */
 let lastAppliedW = 0;
 let lastAppliedH = 0;
-/* ── Can this machine glide the chart edge? ───────────────────────────
- * The rail toggle can move the chart's left edge over the 320ms slide, and
- * the chart is resized on every frame of it. That is only "smooth" while the
- * machine can re-render the chart within one frame. Phones (canvas rasterised
- * at 3× device pixels) and software-rendered laptops cannot: their candles
- * then chase the edge a couple of frames behind, which reads as shaking.
- * There the edge snaps in ONE step (a single library re-render) while the
- * toolbar itself still slides on the compositor. The capability is measured
- * (see probeEdgeGlide) and re-checked live from the frame pace during real
- * toggles; the class flips the CSS transition in App.vue. */
-let edgeGlide = !window.matchMedia("(pointer: coarse)").matches;
+/* ── Glide or snap the chart's edge? ───────────────────────────────────
+ * Panels and the drawing rail change the chart's box. The premium option is
+ * to resize the chart on EVERY frame of the 320–420ms slide, so the candles,
+ * the axes and the price scale ride the moving edge. That costs one full
+ * library re-render per frame (~20 per toggle). It looks perfect on a machine
+ * with a GPU — and shakes on one without: a phone rasterises the canvas at
+ * 2–3× device pixels, a card-less laptop rasterises it in software, and on
+ * both a single re-render spills past the frame budget. The canvas then lags
+ * a frame or two behind the edge, which is exactly the "candles clone /
+ * shake" artefact.
+ *
+ * So glide is OPT-IN and must be earned: snap is the default on every boot.
+ * A machine upgrades only if it clears a hardware gate (not touch, has a real
+ * GPU, enough cores), a cost gate (one real resize+relayout fits a slice of a
+ * 60fps frame) and a burst gate (10 simulated resize frames hold ~60fps).
+ * It drops back to snap if a real toggle ever drops frames. Snapping removes
+ * the CSS transitions that animate the chart's box, so the box changes in one
+ * layout step and the library re-renders exactly once per toggle — no chase,
+ * no ghosting, on any hardware. Stylesheets read the `no-edge-glide` class on
+ * <html> (App.vue and each side panel). */
+let edgeGlide = false;
 function setEdgeGlide(next: boolean): void {
   if (edgeGlide === next) return;
   edgeGlide = next;
   document.documentElement.classList.toggle("no-edge-glide", !next);
 }
-document.documentElement.classList.toggle("no-edge-glide", !edgeGlide);
-/** One-shot probe: time the frames around a 2px resize while idle. One
- *  library re-render that spills past ~2 frames means a per-frame resize
- *  would trail the slide — snap instead. Runs once the chart has settled. */
+document.documentElement.classList.toggle("no-edge-glide", true);
+/** Cached hardware verdict — a software rasteriser never becomes a GPU. */
+let edgeHwBlocked: boolean | null = null;
+function softwareRasteriser(): boolean {
+  try {
+    const probe = document.createElement("canvas");
+    const gl = probe.getContext("webgl", { failIfMajorPerformanceCaveat: false });
+    if (!gl) return true; // no WebGL at all: compositing is CPU-bound
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    if (!dbg) return false;
+    const name = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "").toLowerCase();
+    return /swiftshader|llvmpipe|softpipe|software|basic render/.test(name);
+  } catch {
+    return false;
+  }
+}
+function edgeHardwareBlocked(): boolean {
+  if (edgeHwBlocked !== null) return edgeHwBlocked;
+  edgeHwBlocked =
+    window.matchMedia("(pointer: coarse)").matches ||
+    (navigator.hardwareConcurrency ?? 8) < 4 ||
+    softwareRasteriser();
+  return edgeHwBlocked;
+}
+/** A glide adds this much main-thread work to every frame of the slide. */
+const EDGE_RESIZE_BUDGET_MS = 6;
+/** Time one real resize of this chart (the library renders synchronously). */
+function edgeResizeCostMs(): number {
+  const el = containerRef.value;
+  if (!el || !adapter) return Number.POSITIVE_INFINITY;
+  const w = el.clientWidth;
+  const h = el.clientHeight;
+  if (w < 320 || h < 240) return Number.POSITIVE_INFINITY;
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < 3; i++) {
+    const t0 = performance.now();
+    applyChartResize(w - 1, h);
+    best = Math.min(best, performance.now() - t0);
+  }
+  return best;
+}
+let edgeProbeAttempts = 0;
+const EDGE_PROBE_ATTEMPTS = 3;
+/** Two clean passes are required before glide is trusted. */
+let edgeGlideWins = 0;
+const EDGE_GLIDE_WINS = 2;
+/** One full 420ms slide at 60fps, and the pace it has to keep. */
+const EDGE_BURST_FRAMES = 25;
+const EDGE_BURST_FRAME_MS = 17;
+const EDGE_BURST_WORST_MS = 24;
+/** Downgrade is final for the session: no bouncing between modes. */
+function dropEdgeGlide(): void {
+  edgeProbeAttempts = EDGE_PROBE_ATTEMPTS;
+  edgeGlideWins = 0;
+  edgeTickGaps = [];
+  setEdgeGlide(false);
+}
+/** Replay the real workload — 25 full chart re-renders back to back, exactly
+ *  what a glide does — while the machine is idle, and measure the frame pace.
+ *  Only a machine that holds 60fps through that may glide. */
 function probeEdgeGlide(): void {
-  if (!edgeGlide || !adapter || !containerRef.value) return;
-  if (document.visibilityState !== "visible") return;
+  if (edgeGlide || !adapter || !containerRef.value) return;
+  if (document.visibilityState !== "visible") return; // pacing is meaningless
+  if (edgeHardwareBlocked()) return;
+  if (edgeProbeAttempts >= EDGE_PROBE_ATTEMPTS) return;
+  edgeProbeAttempts++;
+  const lane0 = containerRef.value;
+  if (edgeResizeCostMs() > EDGE_RESIZE_BUDGET_MS) {
+    if (lane0) applyChartResize(lane0.clientWidth, lane0.clientHeight);
+    return;
+  }
   const el = containerRef.value;
   const w = el.clientWidth;
   const h = el.clientHeight;
-  if (w < 320 || h < 200) return;
-  const base: number[] = [];
-  const peak: number[] = [];
+  const gaps: number[] = [];
   let last = performance.now();
-  let phase = 0;
+  let frame = 0;
   const tick = (): void => {
-    if (!adapter) return;
     const now = performance.now();
-    const gap = now - last;
+    if (frame > 0) gaps.push(now - last); // the first gap predates any work
     last = now;
-    if (phase === 0) {
-      base.push(gap);
-      if (base.length < 3) { requestAnimationFrame(tick); return; }
-      phase = 1;
-      applyChartResize(w - 2, h);
+    if (frame < EDGE_BURST_FRAMES && adapter) {
+      // Alternate by 1px: the workload is a full re-render per frame, but the
+      // rehearsal is invisible (the chart never drifts more than a pixel).
+      applyChartResize(w - (frame % 2), h);
+      frame++;
       requestAnimationFrame(tick);
       return;
     }
-    peak.push(gap);
-    if (peak.length < 3) { requestAnimationFrame(tick); return; }
     // Restore to the CURRENT size — the user may have toggled mid-probe.
     const lane = containerRef.value;
     if (lane) applyChartResize(lane.clientWidth, lane.clientHeight);
-    const fastest = Math.min(...base);
-    const worst = Math.max(...peak);
-    // >~1.9 frames and slower than a 38fps frame: not glide-capable.
-    if (worst > Math.max(26, fastest * 1.9)) setEdgeGlide(false);
+    if (gaps.length < EDGE_BURST_FRAMES - 2) return; // rAF died: tab hidden
+    const sorted = [...gaps].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] ?? Number.POSITIVE_INFINITY;
+    const worst = sorted[sorted.length - 1] ?? Number.POSITIVE_INFINITY;
+    if (median <= EDGE_BURST_FRAME_MS && worst <= EDGE_BURST_WORST_MS) {
+      edgeGlideWins++;
+      if (edgeGlideWins >= EDGE_GLIDE_WINS) setEdgeGlide(true);
+    }
   };
   requestAnimationFrame(tick);
 }
-let edgeProbeTimer: number | null = null;
-/** Live check: during any resize burst the observer ticks once per frame;
- *  if the median gap between them is well past a frame, the machine is
- *  dropping frames while resizing — stop gliding for this session. */
+const edgeProbeTimers: number[] = [];
+function onEdgeVisibility(): void {
+  if (document.visibilityState === "visible") probeEdgeGlide();
+}
+/** Live check: during any resize burst the observer ticks once per frame.
+ *  Two consecutive ticks past 22ms mean the machine just missed frames while
+ *  resizing — drop to snap within ~2 frames, not after the slide. A 6-tick
+ *  median check catches a milder, sustained slowdown. */
 let edgeTickAt = 0;
 let edgeTickGaps: number[] = [];
 const edgeBootAt = performance.now();
@@ -1668,10 +1745,19 @@ function noteEdgeTickGap(now: number): void {
   if (edgeTickAt > 0 && now - edgeTickAt < 150) edgeTickGaps.push(now - edgeTickAt);
   else edgeTickGaps = [];
   edgeTickAt = now;
-  if (edgeTickGaps.length < 6) return;
-  const sorted = [...edgeTickGaps].sort((a, b) => a - b);
+  const n = edgeTickGaps.length;
+  if (n >= 2) {
+    const a = edgeTickGaps[n - 2] ?? 0;
+    const b = edgeTickGaps[n - 1] ?? 0;
+    if (a > 22 && b > 22) {
+      dropEdgeGlide();
+      return;
+    }
+  }
+  if (n < 6) return;
+  const sorted = [...edgeTickGaps].sort((x, y) => x - y);
   const median = sorted[Math.floor(sorted.length / 2)] ?? 0;
-  if (median > 30) setEdgeGlide(false);
+  if (median > 24) dropEdgeGlide();
 }
 /** Commits deferred out of an in-flight resize, in arrival order. */
 let chartResizeFlush: (() => void)[] = [];
@@ -7227,11 +7313,18 @@ onMounted(async () => {
   // every resize (fullscreen, panel toggles, orientation) as well.
   window.addEventListener("resize", updatePaneRect);
   updatePaneRect();
-  // Wait for the first data load + layout to settle before timing a render.
-  edgeProbeTimer = window.setTimeout(() => {
-    edgeProbeTimer = null;
-    probeEdgeGlide();
-  }, 2500);
+  // Give the chart time to load history before timing a re-render; retry a
+  // couple of times so a busy boot doesn't lock the session into snap.
+  for (const delay of [2500, 9000, 20000]) {
+    edgeProbeTimers.push(
+      window.setTimeout(() => {
+        if (!adapter || !containerRef.value) return;
+        probeEdgeGlide();
+      }, delay),
+    );
+  }
+  // A background tab reports meaningless frame pacing — retry on focus.
+  document.addEventListener("visibilitychange", onEdgeVisibility);
 });
 
 onBeforeUnmount(() => {
@@ -7239,10 +7332,11 @@ onBeforeUnmount(() => {
     clearTimeout(resizeTimer);
     resizeTimer = null;
   }
-  if (edgeProbeTimer !== null) {
-    clearTimeout(edgeProbeTimer);
-    edgeProbeTimer = null;
+  if (edgeProbeTimers.length > 0) {
+    for (const t of edgeProbeTimers) clearTimeout(t);
+    edgeProbeTimers.length = 0;
   }
+  document.removeEventListener("visibilitychange", onEdgeVisibility);
   document.removeEventListener("pointerdown", indSettingsOutside, true);
   // A VP anchor drag can't survive unmount — drop its listeners frozen.
   window.removeEventListener("pointermove", onVpDragMove);
