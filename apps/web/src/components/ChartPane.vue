@@ -1428,6 +1428,11 @@ function applyChartStyle(): void {
     vert: s.crossVert ?? autoCross,
     horz: s.crossHorz ?? autoCross,
   });
+  // The replay veil and other overlay inks follow the effective background
+  // (REPLAY_VEIL_* above), so repaint the drawing layer when it changes —
+  // a theme flip or a new custom background must not leave the old veil on
+  // screen until the next pointer move.
+  adapter?.requestOverlayPaint();
   // Persist ONLY on a real change: applyChartStyle also runs on every boot,
   // and an unconditional write counted as a local edit — which made the cloud
   // row lose to the boot defaults (a returning account lost its saved
@@ -1458,8 +1463,8 @@ function chartIsCustomized(): boolean {
 watch(isDarkTheme, (isDark, wasDark) => {
   // Canvas inks are resolved from CSS tokens through a small cache; a
   // theme flip invalidates every one of them, otherwise the overlay keeps
-  // painting the previous theme's colours (e.g. a light replay scrim on a
-  // dark chart) until something else forces a re-resolve.
+  // painting the previous theme's colours (tags, labels, hit-test hints)
+  // until something else forces a re-resolve.
   cssColorCache.clear();
   if (chartIsCustomized()) {
     // Bake with the PRE-flip theme pair, so the first switch freezes the
@@ -4063,6 +4068,14 @@ function paintPriceAxis(ctx: CanvasRenderingContext2D, width: number, height: nu
 /* ── Replay cut line ──────────────────────────────────────────────────
  *  The amber 1.5px line with its soft 8px halo and the little ▶ knob, at
  *  the time being picked. Same geometry and inks the DOM layer used. */
+/** Veil over the "future" side of the cut, chosen from the chart's EFFECTIVE
+ *  background — not the app theme. A chart can be dark-themed (dark ink,
+ *  candles, axes) on a LIGHT background, and the dark veil then read as a
+ *  black wall with a hard edge along the cut. On a light chart the future is
+ *  faded towards grey/white; on a dark chart it is dimmed towards black. */
+const REPLAY_VEIL_LIGHT: readonly [string, string] = ["rgba(132, 142, 162, 0.30)", "rgba(255, 255, 255, 0.38)"];
+const REPLAY_VEIL_DARK: readonly [string, string] = ["rgba(6, 10, 22, 0.60)", "rgba(9, 14, 28, 0.34)"];
+
 function paintReplayLine(ctx: CanvasRenderingContext2D, width: number, height: number): void {
   const x = replayVlX.value;
   if (!replay.active || !replay.picking || x === null) return;
@@ -4074,13 +4087,14 @@ function paintReplayLine(ctx: CanvasRenderingContext2D, width: number, height: n
   // TradingView does so the cut reads at a glance — history on the left stays
   // untouched, the part that replay will reveal is dimmed.
   if (x + 1 < width) {
-    ctx.fillStyle = cssColor("var(--chart-scrim)");
+    const veil = chartBgIsLight() ? REPLAY_VEIL_LIGHT : REPLAY_VEIL_DARK;
+    ctx.fillStyle = veil[0];
     ctx.fillRect(x + 1, 0, width - x - 1, height);
     // Second, softer pass towards the chart background: the future's
     // candles and drawings lose a little more opacity (they read as
     // fading out, TradingView-style) without the band turning into a
     // flat slab of colour.
-    ctx.fillStyle = cssColor("var(--chart-scrim-fade)");
+    ctx.fillStyle = veil[1];
     ctx.fillRect(x + 1, 0, width - x - 1, height);
   }
   // .replay-vl.picking — amber line inside an amber glow

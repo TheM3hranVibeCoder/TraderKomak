@@ -32,11 +32,6 @@
   --btn-hover: rgba(255, 255, 255, 0.11);
   --chart-bg: #0d1220;
   --chart-grid: rgba(148, 163, 205, 0.06);
-  /* Replay picker: the "future" side of the cut line, TradingView-style */
-  --chart-scrim: rgba(6, 10, 22, 0.6);
-  /* Second pass over the future side: pushes its candles/drawings a
-     little further towards the chart background (fading, not tinting) */
-  --chart-scrim-fade: rgba(9, 14, 28, 0.34);
   /* Painted in CSS so the drawing layer can sit between it and the candles */
   --chart-bg-gradient: linear-gradient(180deg, #171a3a 0%, #0b1120 100%);
   /* OPAQUE on purpose: these panels animate their width while the chart
@@ -84,8 +79,6 @@
   --btn-hover: rgba(15, 23, 42, 0.09);
   --chart-bg: #ffffff;
   --chart-grid: #f1f5f9;
-  --chart-scrim: rgba(132, 142, 162, 0.3);
-  --chart-scrim-fade: rgba(255, 255, 255, 0.38);
   --chart-bg-gradient: linear-gradient(180deg, #e4e9ff 0%, #fdf2f8 100%);
   /* Opaque for the same reason as the dark theme: a sliding panel must not
      sample the chart it is resizing. */
