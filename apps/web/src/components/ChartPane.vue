@@ -1587,30 +1587,27 @@ let adapter: ChartAdapter | null = null;
 let ro: ResizeObserver | null = null;
 /** True while a chart resize is mid-flight; data commits wait one frame. */
 let chartResizeInFlight = false;
-/** The chart's canvas is always kept AT LEAST as wide as its pane, right
- *  pinned (see the CSS below). That single rule is what makes every panel and
- *  rail open/close look like a smooth resize without ever re-rendering the
- *  library frame by frame:
+/** While a panel or rail animates its width this pane is re-laid-out on every
+ *  frame, and the chart is resized on every one of those frames — in lock-step
+ *  with the moving edge, never a step behind it.
  *
- *  - Shrink (panel opens, rail opens → the pane narrows): the canvas keeps its
- *    width and the pane simply crops it on the left. The visible candles sit
- *    the same distance from the right edge as they will at rest, so the crop
- *    IS the resize — no stale raster is ever stretched, and only the far-left
- *    candles disappear under the edge.
- *  - Grow (panel closes, rail closes → the pane widens): the canvas is grown
- *    once, up front, with headroom; the widening pane reveals the extra
- *    already-rendered width instead of squeezing a canvas that is too narrow
- *    (which would leave an empty strip).
+ *  Two things make that smooth instead of shaky:
  *
- *  One real resize lands when the burst settles. Because Lightweight Charts
- *  anchors the right edge and keeps the bar spacing on a width change, that
- *  re-render is pixel-identical to the crop/reveal the user just watched, so
- *  it is invisible. Cost: 2 re-renders per toggle instead of ~25, on every
- *  machine, GPU or not. */
-const RESIZE_SETTLE_MS = 120;
-/** Extra canvas width granted when the pane grows, so the whole slide is a
- *  reveal. Covers the widest possible reveal (a 320px panel + the rail). */
-const RESIZE_GROW_MARGIN = 400;
+ *  1. `adapter.resize()` passes `forceRepaint: true`, so the library finishes
+ *     the resize AND repaints in the same frame. Without it the canvas gets
+ *     its new CSS box immediately but is re-painted on the next frame, and the
+ *     browser stretches the stale bitmap into the new box for one frame — the
+ *     "vibrating / cloned candles".
+ *  2. `lockVisibleTimeRangeOnResize` is OFF (see chartAdapter): a width change
+ *     keeps the bar spacing and the right edge, so no candle moves sideways
+ *     while the pane reveals/covers more bars. Nothing inside the canvas
+ *     drifts, and the price scale stays welded to the moving edge.
+ *
+ *  The DOM overlays (drawings, tags, badges) are re-projected on the same
+ *  frame — they are anchored to the pane's left edge, so a width change moves
+ *  every projected x by the same delta and skipping the projection would make
+ *  them trail the candles until the slide ended. */
+const RESIZE_SETTLE_MS = 90;
 let resizeTimer: number | null = null;
 /** The size the last applied resize landed on — the settle pass compares. */
 let lastAppliedW = 0;
@@ -1630,6 +1627,12 @@ function commitWhenStable(fn: () => void): void {
  *  re-layout. */
 function applyChartResize(width: number, height: number): void {
   if (!adapter) return;
+  // Lightweight Charts floors every requested size to an even CSS pixel. Do
+  // the same here so `lastAppliedW/H` describe the size the library actually
+  // uses — otherwise every frame looks like a new size and the settle pass
+  // keeps re-sizing. (The even floor also keeps the plot on whole pixels.)
+  width = Math.max(2, Math.floor(width / 2) * 2);
+  height = Math.max(2, Math.floor(height / 2) * 2);
   // A resize invalidates the pan-shift anchors (their screen heights and
   // pixel baselines describe the OLD layout) — re-project exactly instead.
   clearPanShift();
@@ -1647,6 +1650,11 @@ function applyChartResize(width: number, height: number): void {
   // away — otherwise they keep the old pixel geometry (and appear to slide
   // around) until the next pan/zoom event lands. The rAF guarantees the
   // library has finished its own re-layout before we read coordinates.
+  //
+  // This also runs during a panel/rail slide. That matters: the overlay layers
+  // are anchored to the pane's LEFT edge, and a width change shifts every
+  // projected x by the width delta, so a slide that skipped this would leave
+  // drawings/badges trailing the candles until the settle pass snapped them.
   requestAnimationFrame(() => {
     chartResizeInFlight = false;
     const queued = chartResizeFlush;
@@ -1660,6 +1668,20 @@ function applyChartResize(width: number, height: number): void {
     recalcRects();
     extendRecalcFrames(300);
   });
+}
+
+/** Land the exact resting size once the burst of observer ticks stops (the
+ *  last tick can coalesce with a later layout pass, so the final width/height
+ *  must win). */
+function armResizeSettle(): void {
+  if (resizeTimer !== null) clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = null;
+    const lane = containerRef.value;
+    if (!lane || !adapter) return;
+    if (lane.clientWidth === 0 || lane.clientHeight === 0) return;
+    applyChartResize(lane.clientWidth, lane.clientHeight);
+  }, RESIZE_SETTLE_MS);
 }
 
 /* ── Chart crash recovery ─────────────────────────────────────────────
@@ -7142,32 +7164,22 @@ onMounted(async () => {
     if (!el || !adapter) return;
     const { clientWidth, clientHeight } = el;
     if (clientWidth === 0 || clientHeight === 0) return; // hidden mid-layout
-    if (clientWidth === lastAppliedW && clientHeight === lastAppliedH) return;
-    // The canvas must never be narrower than the pane, or the strip that the
-    // widening pane uncovers is empty. So when the pane grows, grow the canvas
-    // ONCE with headroom and let the slide reveal it (see RESIZE_GROW_MARGIN).
-    // After that `lastAppliedW` is larger than every width this burst will
-    // reach, so the remaining frames all fall through to the settle pass —
-    // no per-frame re-render. When the pane shrinks the canvas is already wide
-    // enough; the pane just crops it. Nothing to do either way.
-    if (clientWidth > lastAppliedW) {
-      applyChartResize(clientWidth + RESIZE_GROW_MARGIN, Math.max(clientHeight, lastAppliedH));
-    } else if (clientHeight > lastAppliedH) {
-      applyChartResize(lastAppliedW, clientHeight);
+    // Compare in the SAME even-pixel space applyChartResize lands on, so a
+    // fractional intermediate layout doesn't count as a new size.
+    const w = Math.max(2, Math.floor(clientWidth / 2) * 2);
+    const h = Math.max(2, Math.floor(clientHeight / 2) * 2);
+    if (w === lastAppliedW && h === lastAppliedH) {
+      // Same size — but still re-arm the settle timer: the tail of a burst can
+      // hold the final tick while an early frame already applied it.
+      armResizeSettle();
+      return;
     }
-    // Land the exact size once the burst stops. LWC anchors the right edge and
-    // keeps the bar spacing on a width change, so this re-render is
-    // pixel-identical to the crop/reveal that just played — invisible.
-    if (resizeTimer !== null) clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(() => {
-      resizeTimer = null;
-      const lane = containerRef.value;
-      if (!lane || !adapter) return;
-      if (lane.clientWidth === 0 || lane.clientHeight === 0) return;
-      if (lane.clientWidth !== lastAppliedW || lane.clientHeight !== lastAppliedH) {
-        applyChartResize(lane.clientWidth, lane.clientHeight);
-      }
-    }, RESIZE_SETTLE_MS);
+    // One observer tick == one frame of whatever moved this box (a panel
+    // width transition, the rail collapse, fullscreen, the window). Resize on
+    // EVERY tick, synchronously, so the chart's edge is never a frame behind
+    // the panel's — see the block comment above the resize state.
+    applyChartResize(clientWidth, clientHeight);
+    armResizeSettle();
   });
   ro.observe(containerRef.value);
   // The fixed body-level tag layer tracks the pane's viewport position on
@@ -9065,19 +9077,13 @@ onBeforeUnmount(() => {
 }
 /* Pin the library's host to the RIGHT edge of the chart box.
  *
- * Why: `chart.resize()` applies the new canvas/table geometry one frame
- * AFTER the container has already re-laid-out (Lightweight Charts schedules
- * its own rAF). The tools rail reserves 42px on the LEFT of this pane, so
- * the pane's right edge never moves between open/closed — but a left-pinned
- * host (the default) carried the whole stale canvas 42px to the right for
- * that one frame, shoving the price scale out and snapping it back: the
- * "price axis shakes for a moment" on every rail toggle.
- *
- * Right-pinned, the host's right edge (where the price scale paints) stays
- * glued to the pane's right edge in every frame; the stale overflow simply
- * falls off the left side, under the toolbar that is sliding over it. Once
- * the library's resize lands, the host grows leftward into the reclaimed
- * space — the price scale never moves. */
+ * The ResizeObserver runs after the pane has already been re-laid-out but
+ * before paint, so for that instant the host's geometry is still the old one.
+ * Right-pinned, its right edge (where the price scale paints) sits exactly on
+ * the pane's right edge in every frame; a left-pinned host would instead hang
+ * the stale width off to the right side of the pane. The library then resizes
+ * and repaints synchronously (see adapter.resize), so the host's left edge
+ * catches up in the same frame — the scale never leaves the pane's edge. */
 .chart-container > :deep(.tv-lightweight-charts) {
   position: absolute;
   top: 0;

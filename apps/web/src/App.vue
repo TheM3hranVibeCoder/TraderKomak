@@ -465,28 +465,17 @@ function onTimeframeChange(next: Timeframe): void {
 }
 /* Drawing-toolbar collapse now works on EVERY screen size (the tools-tab
    below toggles it). The column is an OVERLAY that slides on the compositor
-   (transform only), exactly like the phone watchlist drawer: animating its
-   WIDTH reflowed the chart on every frame, and every chart resize is a full
-   re-render of the whole chart — on a laptop without a graphics card the
-   chart visibly shook for the length of the slide. The chart's space is now
-   reclaimed in ONE instant step, so the library resizes once per toggle and
-   the slide itself touches no layout. */
-/* ── Drawing toolbar: overlay slide + instant chart resize ─────────────
+   (transform only) while the chart reclaims its space in lock-step; see the
+   note on `.chart-pane` below for why that no longer re-spaces the candles. */
+/* ── Drawing toolbar: overlay slide + chart edge in lock-step ──────────
    Professional layout (TradingView-style): the toolbar is a GPU-composited
-   overlay that slides in/out, and the chart resizes in ONE clean step when
-   the toggle happens — never during the slide. Two reasons this is the
-   right call:
-     1. LWC's resize() is a full synchronous re-render. Calling it every
-        frame during a 420ms slide = ~17 re-renders on a software-rendered
-        laptop → the chart visibly shakes / the canvas and its container
-        desync into a visible gap. Coalescing only masks it (fewer, bigger
-        jumps). There is no way to animate LWC's internal canvas size
-        smoothly on a no-GPU machine — the canvas must snap.
-     2. The slide itself is compositor-only (transform), so it stays 60fps
-        regardless of GPU. The chart snaps cleanly once at the start of the
-        toggle; the toolbar then slides into the space that's already free.
-   The chart's space is reclaimed with an INSTANT margin-left (transition:
-   none) so the library resizes exactly once per toggle. */
+   overlay that slides in/out, and the chart's left edge moves with it on the
+   SAME 320ms curve. That is safe now: a chart width change no longer
+   re-scales the bars (see `lockVisibleTimeRangeOnResize: false` in
+   chartAdapter), so each animation frame is just "more or less of the same
+   picture" — a dropped frame cannot smear or clone the candles. The old
+   width-animation shake came from the time scale re-spacing every bar on
+   every frame. */
 .main :deep(.drawing-toolbar) {
   position: absolute;
   left: 0;
@@ -508,10 +497,9 @@ function onTimeframeChange(next: Timeframe): void {
   border-right-color: transparent;
 }
 /* The chart's left edge glides in lock-step with the toolbar (same 320ms
-   curve). The chart is NOT re-rendered during the glide: its canvas stays
-   right-pinned and wider than the pane, so the pane simply crops/reveals it
-   (see the ResizeObserver in ChartPane), and one pixel-identical re-render
-   lands when the slide settles. */
+   curve), and the chart is resized on every frame of that glide. That is safe
+   now: `adapter.resize` repaints synchronously (no stale-bitmap stretch) and a
+   width change no longer re-spaces the bars (see chartAdapter). */
 .main .chart-pane {
   margin-left: 0;
   transition: margin-left 320ms cubic-bezier(0.32, 0.72, 0, 1);

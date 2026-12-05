@@ -368,10 +368,18 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
       minBarSpacing: 0.1, // deep zoom-out — all 20000 bars fit on screen
       fixLeftEdge: false,
       fixRightEdge: false,
-      // Never let the library yank the viewport to the live edge on a new
-      // bar — the user's scrolled position must survive candle closes.
+      // Never yank the viewport to the live edge on a new bar — the user's
+      // scrolled position must survive candle closes.
       shiftVisibleRangeOnNewBar: false,
-      lockVisibleTimeRangeOnResize: true,
+      // CRITICAL for smooth panel/rail slides: a width change must NOT
+      // rescale the bars. With this off the library keeps the bar spacing and
+      // anchors the right edge, so every candle stays on the same pixel while
+      // the pane reveals/covers more bars at its left. That makes a resize a
+      // pure "more or less of the same picture" operation: no candle drift,
+      // no slice of the raster to smear, and a dropped frame is invisible.
+      // (Locking the visible range instead would re-scale every bar on every
+      // frame of the animation — the vibration this option used to cause.)
+      lockVisibleTimeRangeOnResize: false,
     },
     handleScroll: {
       mouseWheel: true,
@@ -1114,7 +1122,14 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     },
 
     resize(width: number, height: number): void {
-      chart.resize(width, height);
+      // forceRepaint is the whole trick: without it the canvases get their new
+      // CSS box synchronously but their bitmaps are only re-painted on the
+      // library's NEXT animation frame — so the browser would stretch the
+      // previous bitmap into the new box for one frame. During a panel/rail
+      // slide that one-frame stretch is exactly the "vibrating / cloned
+      // candles" artefact. `true` finishes the resize (and its paint) in this
+      // very frame, so the chart's edge lands together with the panel's.
+      chart.resize(width, height, true);
     },
 
     setTheme(isDark: boolean): void {
