@@ -682,8 +682,8 @@ nav.right-rail {
   align-items: center;
   justify-content: center;
   background: var(--bg-watchlist);
-  backdrop-filter: blur(20px) saturate(1.3);
-  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  /* The rail never moves, but the surface is opaque now — the blur only cost
+     a full-column read every frame on software-rendered machines. */
   border: none;
   border-left: 1px solid var(--border);
   outline: none;

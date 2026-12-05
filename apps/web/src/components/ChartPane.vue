@@ -1587,31 +1587,62 @@ let adapter: ChartAdapter | null = null;
 let ro: ResizeObserver | null = null;
 /** True while a chart resize is mid-flight; data commits wait one frame. */
 let chartResizeInFlight = false;
-/** While a panel or rail animates its width this pane is re-laid-out on every
- *  frame, and the chart is resized on every one of those frames — in lock-step
- *  with the moving edge, never a step behind it.
+/** Panels and the drawing rail animate their width, so this pane is re-laid
+ *  out on every frame of that slide. Re-rendering the whole library on each of
+ *  those frames (~25 full repaints per toggle, price scale, drawings and pine
+ *  primitives included) is what made candles shake, ghost and "clone" on
+ *  phones and on machines without a GPU: one repaint spills past the frame
+ *  budget, the canvas falls behind the moving edge, and the compositor keeps
+ *  showing a stretched older bitmap.
  *
- *  Two things make that smooth instead of shaky:
+ *  So the chart is NOT re-rendered frame by frame. Its host is right-pinned
+ *  (see the CSS below) and always kept at least as wide as the pane:
  *
- *  1. `adapter.resize()` passes `forceRepaint: true`, so the library finishes
- *     the resize AND repaints in the same frame. Without it the canvas gets
- *     its new CSS box immediately but is re-painted on the next frame, and the
- *     browser stretches the stale bitmap into the new box for one frame — the
- *     "vibrating / cloned candles".
- *  2. `lockVisibleTimeRangeOnResize` is OFF (see chartAdapter): a width change
- *     keeps the bar spacing and the right edge, so no candle moves sideways
- *     while the pane reveals/covers more bars. Nothing inside the canvas
- *     drifts, and the price scale stays welded to the moving edge.
+ *  - Shrink (a panel/rail opens → the pane narrows): the canvas keeps its
+ *    width and the pane simply crops it on the left. Bar spacing and the right
+ *    edge are unchanged, so the crop IS the resize — no stale raster is ever
+ *    stretched, and nothing inside the canvas moves.
+ *  - Grow (a panel/rail closes → the pane widens): the canvas is grown ONCE,
+ *    with headroom, and the widening pane reveals already-rendered pixels
+ *    instead of squeezing a canvas that is too narrow.
  *
- *  The DOM overlays (drawings, tags, badges) are re-projected on the same
- *  frame — they are anchored to the pane's left edge, so a width change moves
- *  every projected x by the same delta and skipping the projection would make
- *  them trail the candles until the slide ended. */
-const RESIZE_SETTLE_MS = 90;
+ *  One exact resize lands when the burst settles. Because a width change keeps
+ *  the bar spacing and anchors the right edge, that re-render is pixel-
+ *  identical to the crop/reveal that just played, so it is invisible.
+ *
+ *  The DOM overlay layers are shifted by the same crop/reveal delta
+ *  (`--tk-chart-dx`) so handles, hit areas and tags stay glued to the candles
+ *  without re-projecting anything during the slide. The right price scale is
+ *  held across the slide too (see holdPriceScale), so only its width changes. */
+/** Quiet time after the last observer tick before the exact resting size is
+ *  rendered. Must be comfortably longer than a frame on a slow device: the
+ *  observer delivers one tick per rendered frame, and a settle that fires in
+ *  a gap between two frames would shrink the headroom canvas mid-slide and
+ *  make the next tick grow it again — two extra full re-renders (and the
+ *  clone/ghost those cause). 300ms is well under the length of a panel
+ *  transition (420ms), so a slide still gets its own ticks. */
+const RESIZE_SETTLE_MS = 300;
+/** A panel's width transition is 420ms. Never land the settling resize sooner
+ *  than that after the slide's first tick, so a sparse frame in a throttled
+ *  tab is not mistaken for the end of the slide (which would shrink the
+ *  headroom canvas mid-transition and make the next tick grow it again). */
+const SLIDE_MIN_MS = 480;
+/** Extra canvas width granted when the pane GROWS during a slide. The pane is
+ *  then widened over an already-rendered canvas (a reveal) instead of forcing
+ *  the library to re-render on every frame. Covers a 320px panel + the rail. */
+const RESIZE_GROW_MARGIN = 400;
 let resizeTimer: number | null = null;
+/** When the current slide's first size change was observed. */
+let slideStartedAt = 0;
 /** The size the last applied resize landed on — the settle pass compares. */
 let lastAppliedW = 0;
 let lastAppliedH = 0;
+/** Last pane size seen by the observer (differs from the canvas size while a
+ *  slide crops/reveals a canvas of another width). */
+let paneW = 0;
+let paneH = 0;
+/** True between the first width change of a slide and its settle pass. */
+let slideActive = false;
 /** Commits deferred out of an in-flight resize, in arrival order. */
 let chartResizeFlush: (() => void)[] = [];
 /** Run a chart data commit now, or right after the in-flight resize lands. */
@@ -1644,17 +1675,13 @@ function applyChartResize(width: number, height: number): void {
   adapter.resize(width, height);
   lastAppliedW = width;
   lastAppliedH = height;
+  updateSlideOffset();
   // Re-measure the axis sizes on every layout change
   updateAxisSizes();
   // Re-project rectangles & the badge onto the NEW coordinate mapping right
   // away — otherwise they keep the old pixel geometry (and appear to slide
   // around) until the next pan/zoom event lands. The rAF guarantees the
   // library has finished its own re-layout before we read coordinates.
-  //
-  // This also runs during a panel/rail slide. That matters: the overlay layers
-  // are anchored to the pane's LEFT edge, and a width change shifts every
-  // projected x by the width delta, so a slide that skipped this would leave
-  // drawings/badges trailing the candles until the settle pass snapped them.
   requestAnimationFrame(() => {
     chartResizeInFlight = false;
     const queued = chartResizeFlush;
@@ -1666,22 +1693,52 @@ function applyChartResize(width: number, height: number): void {
     updateBadgePosition();
     updatePaneRect();
     recalcRects();
-    extendRecalcFrames(300);
+    // Covers the settle render plus the pinned price range's grow-only fit,
+    // so every overlay keeps projecting onto the same mapping as the candles.
+    extendRecalcFrames(450);
   });
+}
+
+/** While a slide crops/reveals a canvas of a different width, every overlay
+ *  coordinate is still expressed in CANVAS space (the library was not
+ *  re-projected). Shift the DOM layers by the canvas-to-pane delta so handles,
+ *  hit areas and tags stay glued to the candles without touching the chart. */
+function updateSlideOffset(): void {
+  const pane = paneRef.value;
+  const lane = containerRef.value;
+  if (!pane || !lane) return;
+  const dx = Math.round(lane.clientWidth) - lastAppliedW;
+  pane.style.setProperty("--tk-chart-dx", dx + "px");
+  // Axis tags live in a fixed body-level layer positioned from `paneRect`.
+  // With the canvas cropped/revealed, its origin no longer matches the pane's
+  // left edge, so refresh the measured origin in the same tick or the tags
+  // trail the price scale by the crop amount until the slide settles.
+  updatePaneRect();
 }
 
 /** Land the exact resting size once the burst of observer ticks stops (the
  *  last tick can coalesce with a later layout pass, so the final width/height
- *  must win). */
+ *  must win). This is the ONLY rendered resize of the whole slide. */
 function armResizeSettle(): void {
   if (resizeTimer !== null) clearTimeout(resizeTimer);
+  // Quiescence wins, but a slide that is still animating keeps its busy time:
+  // settling mid-transition would throw away the headroom and force another
+  // full render when the next frame lands.
+  const leftInSlide = slideStartedAt > 0 ? slideStartedAt + SLIDE_MIN_MS - performance.now() : 0;
   resizeTimer = window.setTimeout(() => {
     resizeTimer = null;
     const lane = containerRef.value;
     if (!lane || !adapter) return;
     if (lane.clientWidth === 0 || lane.clientHeight === 0) return;
-    applyChartResize(lane.clientWidth, lane.clientHeight);
-  }, RESIZE_SETTLE_MS);
+    paneW = Math.max(2, Math.floor(lane.clientWidth / 2) * 2);
+    paneH = Math.max(2, Math.floor(lane.clientHeight / 2) * 2);
+    applyChartResize(paneW, paneH);
+    slideActive = false;
+    slideStartedAt = 0;
+    // The slide has stopped. Keep the pinned price range (a sidebar resize
+    // must not move the chart) unless widening revealed bars outside it.
+    adapter.settlePriceScale();
+  }, Math.max(RESIZE_SETTLE_MS, leftInSlide));
 }
 
 /* ── Chart crash recovery ─────────────────────────────────────────────
@@ -3112,9 +3169,14 @@ const paneRect = ref({ left: 0, top: 0, right: 0, bottom: 0 });
 const innerW = ref(0);
 const innerH = ref(0);
 function updatePaneRect(): void {
-  const r = containerRef.value?.getBoundingClientRect();
+  const el = containerRef.value;
+  const r = el?.getBoundingClientRect();
   if (!r) return;
-  paneRect.value = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+  // Body-level tags are positioned from drawing x in CANVAS space. When a
+  // slide crops/reveals a canvas of another width, the canvas origin differs
+  // from the pane's left edge — shift the tag origin by the same delta.
+  const dx = (el?.clientWidth ?? 0) - lastAppliedW;
+  paneRect.value = { left: r.left + dx, top: r.top, right: r.right, bottom: r.bottom };
   innerW.value = window.innerWidth;
   innerH.value = window.innerHeight;
 }
@@ -7166,19 +7228,41 @@ onMounted(async () => {
     if (clientWidth === 0 || clientHeight === 0) return; // hidden mid-layout
     // Compare in the SAME even-pixel space applyChartResize lands on, so a
     // fractional intermediate layout doesn't count as a new size.
-    const w = Math.max(2, Math.floor(clientWidth / 2) * 2);
-    const h = Math.max(2, Math.floor(clientHeight / 2) * 2);
-    if (w === lastAppliedW && h === lastAppliedH) {
-      // Same size — but still re-arm the settle timer: the tail of a burst can
-      // hold the final tick while an early frame already applied it.
+    paneW = Math.max(2, Math.floor(clientWidth / 2) * 2);
+    paneH = Math.max(2, Math.floor(clientHeight / 2) * 2);
+    if (lastAppliedW === 0) {
+      // First layout: the chart is created at its resting size — normal fit.
+      applyChartResize(paneW, paneH);
       armResizeSettle();
       return;
     }
-    // One observer tick == one frame of whatever moved this box (a panel
-    // width transition, the rail collapse, fullscreen, the window). Resize on
-    // EVERY tick, synchronously, so the chart's edge is never a frame behind
-    // the panel's — see the block comment above the resize state.
-    applyChartResize(clientWidth, clientHeight);
+    if (paneW === lastAppliedW && paneH === lastAppliedH) {
+      // Same size — re-arm the settle timer (the tail of a burst can hold the
+      // final tick while an early frame already applied it).
+      updateSlideOffset();
+      armResizeSettle();
+      return;
+    }
+    // A width change re-fits the price scale (its range is derived from the
+    // visible bars), so pin the range for the whole slide. Only its WIDTH may
+    // change — the chart must not move vertically while a panel or rail does.
+    if (!slideActive) {
+      slideActive = true;
+      slideStartedAt = performance.now();
+      adapter.holdPriceScale();
+    }
+    if (paneW > lastAppliedW) {
+      // Grow: give the canvas headroom ONCE, then let the widening pane reveal
+      // already-rendered pixels (no per-frame library re-render).
+      applyChartResize(paneW + RESIZE_GROW_MARGIN, Math.max(paneH, lastAppliedH));
+    } else if (paneH > lastAppliedH) {
+      // A taller pane cannot be revealed — resize the height (width kept).
+      applyChartResize(lastAppliedW, paneH);
+    } else {
+      // Shrink (or grow within the granted headroom): the pane crops/reveals
+      // the canvas. Nothing to render — only the overlay offset changes.
+      updateSlideOffset();
+    }
     armResizeSettle();
   });
   ro.observe(containerRef.value);
@@ -9046,6 +9130,9 @@ onBeforeUnmount(() => {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  /* Crop/reveal offset applied to the DOM overlays while a panel or rail
+     animates the chart's width (see updateSlideOffset). */
+  --tk-chart-dx: 0px;
   /* Gradient painted in CSS (not by the charting canvas) so the drawing
      layer can sit between this background and the candle canvas */
   background: var(--chart-bg-gradient);
@@ -9540,7 +9627,7 @@ onBeforeUnmount(() => {
      chart panned. Promoting the layer to its own composited layer keeps its
      invalidation independent of the canvas — drawings stay glued to the
      chart. (No visual change: translateZ(0) is a no-op transform.) */
-  transform: translateZ(0);
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
   will-change: transform;
   backface-visibility: hidden;
 }
@@ -9551,6 +9638,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 6;
   pointer-events: none;
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
 }
 /* Sessions indicator background boxes — behind the drawings layer. */
 .pine-objects-layer {
@@ -9558,7 +9646,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  transform: translateZ(0);
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
   will-change: transform;
   backface-visibility: hidden;
 }
@@ -9624,7 +9712,7 @@ onBeforeUnmount(() => {
   z-index: 0;
   pointer-events: none;
   /* Same software-rendering projection fix as .drawing-layer above. */
-  transform: translateZ(0);
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
   will-change: transform;
   backface-visibility: hidden;
 }
@@ -9651,7 +9739,7 @@ onBeforeUnmount(() => {
   z-index: 0;
   pointer-events: none;
   /* Same software-rendering projection fix as .session-layer above. */
-  transform: translateZ(0);
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
   will-change: transform;
   backface-visibility: hidden;
 }
@@ -9710,6 +9798,7 @@ onBeforeUnmount(() => {
      keep pointer priority where they overlap. */
   z-index: 3;
   pointer-events: none;
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
 }
 .vp-anchor {
   position: absolute;
@@ -9760,6 +9849,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 3;
   pointer-events: none;
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
 }
 /* The SELECTED drawing's grab areas always win the pointer — resizing
    follows the selection no matter which drawings overlap it. Handles
@@ -10613,6 +10703,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   pointer-events: none;
+  transform: translate3d(var(--tk-chart-dx, 0px), 0, 0);
 }
 .demo-lines,
 .demo-tag-layer {

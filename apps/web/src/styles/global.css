@@ -39,7 +39,12 @@
   --chart-scrim-fade: rgba(9, 14, 28, 0.34);
   /* Painted in CSS so the drawing layer can sit between it and the candles */
   --chart-bg-gradient: linear-gradient(180deg, #171a3a 0%, #0b1120 100%);
-  --bg-watchlist: linear-gradient(180deg, rgba(18, 24, 44, 0.82) 0%, rgba(15, 20, 38, 0.72) 40%, rgba(22, 18, 42, 0.78) 75%, rgba(13, 17, 32, 0.82) 100%);
+  /* OPAQUE on purpose: these panels animate their width while the chart
+     shrinks beside them, so a translucent surface showed the chart pixels
+     the panel was covering (the chart's old columns) through a stale
+     backdrop-filter snapshot — read as cloned/ghost candles on slow
+     machines. No alpha, no blur, nothing to lag behind. */
+  --bg-watchlist: linear-gradient(180deg, #12182c 0%, #0f1426 40%, #16122a 75%, #0d1120 100%);
   --radius-lg: 14px;
   --radius-md: 10px;
   --glow-accent: 0 0 0 1px rgba(59, 130, 246, 0.35), 0 4px 18px rgba(59, 130, 246, 0.25);
@@ -82,7 +87,9 @@
   --chart-scrim: rgba(132, 142, 162, 0.3);
   --chart-scrim-fade: rgba(255, 255, 255, 0.38);
   --chart-bg-gradient: linear-gradient(180deg, #e4e9ff 0%, #fdf2f8 100%);
-  --bg-watchlist: linear-gradient(180deg, rgba(240, 244, 255, 0.85) 0%, rgba(248, 250, 255, 0.72) 40%, rgba(252, 244, 252, 0.78) 75%, rgba(238, 243, 255, 0.85) 100%);
+  /* Opaque for the same reason as the dark theme: a sliding panel must not
+     sample the chart it is resizing. */
+  --bg-watchlist: linear-gradient(180deg, #f0f4ff 0%, #f8faff 40%, #fcf4fc 75%, #eef3ff 100%);
   --radius-lg: 14px;
   --radius-md: 10px;
   --glow-accent: 0 0 0 1px rgba(41, 98, 255, 0.25), 0 4px 18px rgba(41, 98, 255, 0.16);

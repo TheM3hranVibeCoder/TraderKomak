@@ -509,8 +509,10 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 320px;
   background: var(--bg-watchlist);
-  backdrop-filter: blur(20px) saturate(1.3);
-  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  /* No backdrop-filter: this panel animates its width while the chart
+     shrinks beside it, and a blur re-samples the vacated chart columns every
+     frame (ghost candles + a needless blur on every frame). The surface is
+     opaque, so the filter had nothing visible to add anyway. */
   border-left: 1px solid transparent;
   display: flex;
   flex-direction: column;

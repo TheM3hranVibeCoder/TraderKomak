@@ -609,8 +609,9 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 320px;
   background: var(--bg-watchlist);
-  backdrop-filter: blur(20px) saturate(1.3);
-  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  /* No backdrop-filter while the width animates — see WatchlistPanel: the
+     blur re-samples the chart columns the panel is progressively covering,
+     which left a blurred copy of the candles (ghost) on slow machines. */
   border-left: 1px solid transparent;
   display: flex;
   flex-direction: column;
