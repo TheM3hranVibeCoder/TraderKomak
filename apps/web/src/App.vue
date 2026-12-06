@@ -9,9 +9,11 @@ import { startCloudSync } from "@/services/cloudSync";
 import { wasAuthOnDevice, authInFlight } from "@/stores/auth";
 import { startMemberPresence, stopMemberPresence } from "@/services/presence";
 import { useNewsStore } from "@/stores/news";
+import { useChartTabsStore } from "@/stores/chartTabs";
 import NewsPanel from "@/components/NewsPanel.vue";
 import TopToolbar from "@/components/TopToolbar.vue";
 import ChartPane from "@/components/ChartPane.vue";
+import ChartTabs from "@/components/ChartTabs.vue";
 import WatchlistPanel from "@/components/WatchlistPanel.vue";
 import ChatPanel from "@/components/ChatPanel.vue";
 import DrawingToolbar from "@/components/DrawingToolbar.vue";
@@ -28,6 +30,10 @@ const watchlist = useWatchlistStore();
 const chat = useChatStore();
 const news = useNewsStore();
 const auth = useAuthStore();
+const chartTabs = useChartTabsStore();
+// Seed the permanent first tab from the persisted symbol/timeframe before
+// market.init() starts loading, so every later switch has a tab to return to.
+chartTabs.init();
 
 // Gate: charts only for signed-in users with a username picked. While the
 // session is still restoring we optimistically let returning users in
@@ -378,7 +384,10 @@ function onTimeframeChange(next: Timeframe): void {
         </svg>
       </button>
       <DrawingToolbar />
-      <ChartPane :candles="market.candles" :is-loading="market.isLoading" :error="market.error" :instrument="market.instrument" />
+      <div class="chart-stack">
+        <ChartTabs v-if="!chartFullscreen" />
+        <ChartPane :candles="market.candles" :is-loading="market.isLoading" :error="market.error" :instrument="market.instrument" />
+      </div>
       <WatchlistPanel />
       <ChatPanel />
       <NewsPanel />
@@ -509,6 +518,27 @@ function onTimeframeChange(next: Timeframe): void {
   margin-left: 50px;
 }
 
+/* Chart tabs sit above the chart card. The stack owns the chart's flex slot;
+   the tab strip glides left/right with the drawing toolbar exactly like the
+   chart's own left edge (42px toolbar + 8px gutter). */
+.chart-stack {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.main .chart-stack .chart-pane {
+  margin-top: 0;
+}
+.main .chart-tabs {
+  margin-left: 0;
+  transition: margin-left 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.main.tools-open .chart-tabs {
+  margin-left: 42px;
+}
+
 /* Open/close tab riding the toolbar's lower edge — sits 20% up from the
    bottom of the chart area. Toolbar open → arrow points left (collapse);
    collapsed → tab hugs the screen edge, arrow points right (expand). */
@@ -563,6 +593,7 @@ function onTimeframeChange(next: Timeframe): void {
   .main:not(.tools-open) .tools-tab { left: 0; }
   /* phone rail is 36px wide + the chart's 8px gutter */
   .main.tools-open .chart-pane { margin-left: 44px; }
+  .main.tools-open .chart-tabs { margin-left: 36px; }
 
 
 

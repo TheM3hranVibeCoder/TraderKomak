@@ -14,6 +14,7 @@ import { useReplayStore } from "@/stores/replay";
 import { useDemoStore, demoValuePerPrice, type DemoSide, type DemoStatus, type DemoKind } from "@/stores/demo";
 import { useIndicatorsStore, sessionKindAt, nextBoundaryAfter, boundaryEpoch, CHAIN_NEXT, tzOffsetMin, inSession, localMinutesOfDay, type SessionDef, type CustomSession } from "@/stores/indicators";
 import { usePineStore } from "@/stores/pine";
+import { useChartTabsStore } from "@/stores/chartTabs";
 import { compile, PineError, type PineVM, type PineInputDecl } from "@/pine";
 import { PineTailError } from "@/chart/chartAdapter";
 import PineEditor from "./PineEditor.vue";
@@ -34,6 +35,7 @@ const drawingsStore = useDrawingsStore();
 const replay = useReplayStore();
 const demo = useDemoStore();
 const indicators = useIndicatorsStore();
+const chartTabs = useChartTabsStore();
 
 /* ── Sessions indicator: market-session background boxes ─────────────── */
 interface SessionBoxPx {
@@ -2269,8 +2271,12 @@ function commitChartDataInner(candles: Candle[], freshMount = false): void {
     // one frame later, after the library's own scheduled work settles — it is
     // the final word on where a fresh chart opens. (focusLast no-ops while
     // the chart is still empty.)
+    //
+    // A chart-tab switch instead restores the tab's saved viewport (see the
+    // pendingView watcher) — leave the viewport to it.
+    const tabViewPending = chartTabs.hasPendingView();
     requestAnimationFrame(() => {
-      if (!adapter) return;
+      if (!adapter || tabViewPending) return;
       adapter.focusLast();
     });
   }
@@ -2378,6 +2384,38 @@ watch(
     }
   },
   { deep: false }
+);
+
+/* Chart-tab restore: the tab store swaps the singleton series, then asks the
+   chart to put its saved logical range back once the new data has committed.
+   Deferred two ticks + a frame so the displayCandles commit (and LWC's own
+   post-setData layout pass) has finished — otherwise setData would overwrite
+   the range we apply. */
+watch(
+  () => chartTabs.pendingView,
+  (req) => {
+    if (!req) return;
+    void nextTick(() =>
+      nextTick(() => {
+        requestAnimationFrame(() => {
+          if (chartTabs.pendingView?.token !== req.token) return;
+          const ad = adapter;
+          if (!ad) {
+            chartTabs.clearPendingView(req.token);
+            return;
+          }
+          const width = Math.max(5, req.to - req.from);
+          const last = Math.max(0, displayCandles.value.length - 1);
+          const from = Math.min(Math.max(0, req.from), last);
+          ad.setLogicalRange({ from, to: from + width });
+          // setInstrument re-arms autoscale; a replay tab keeps its frozen
+          // scale (and the replay price tag owns the axis).
+          if (replay.active) ad.setPriceAutoScale(false);
+          chartTabs.clearPendingView(req.token);
+        });
+      })
+    );
+  }
 );
 
 watch(
@@ -4728,6 +4766,12 @@ const buildPolyPixel = (
       if (kind === "vline") {
         const x = ad.timeToX((it as DrawingVLine).time);
         if (x === null) continue;
+        // A vertical line whose time sits outside the plotted area (panned
+        // away, or in replay's cut-away future) must not project: the canvas
+        // line is clipped to the chart, but its body-level date tag is not —
+        // it would float over the price axis / watchlist. Drop it here so the
+        // tag disappears together with the line.
+        if (x < 0 || x > chartW1) continue;
         singleOut.push({ id: it.id, kind, x, y: 0, hx: x, hy: chartH1 / 2, time: (it as DrawingVLine).time, price: 0, color: it.color, dash: it.dash, width: it.width, selected });
       } else {
         const y = ad.getPriceY((it as DrawingHLine).price);

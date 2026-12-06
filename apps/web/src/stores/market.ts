@@ -574,6 +574,73 @@ export const useMarketStore = defineStore("market", () => {
     subscribeCurrent();
   }
 
+  /** Switch symbol AND timeframe in one history fetch (chart tabs). Doing it
+   *  through setInstrument + setTimeframe would fetch the old timeframe first
+   *  and clear it a moment later. */
+  async function setView(next: string, nextTf: Timeframe): Promise<void> {
+    const sameInstrument = next === instrument.value;
+    const sameTimeframe = nextTf === timeframe.value;
+    if (sameInstrument && sameTimeframe) {
+      if (candles.value.length === 0) {
+        await loadHistory();
+        subscribeCurrent();
+      }
+      return;
+    }
+    loadSeq++;
+    awaitingHistory.value = true;
+    ensureWs().unsubscribe();
+    instrument.value = next;
+    timeframe.value = nextTf;
+    candles.value = [];
+    rebuildTimeIndex();
+    error.value = null;
+    await loadHistory();
+    subscribeCurrent();
+  }
+
+  /** Restore a chart tab: put its saved series back instantly (no network
+   *  wait, viewport untouched), resubscribe the live stream, then freshen the
+   *  tail in the background. The tail merge only appends/replaces newer
+   *  candles, so it never shifts the indices the tab's viewport refers to. */
+  async function restoreView(
+    next: string,
+    nextTf: Timeframe,
+    saved: Candle[],
+    savedHasMore: boolean
+  ): Promise<void> {
+    loadSeq++;
+    ensureWs().unsubscribe();
+    instrument.value = next;
+    timeframe.value = nextTf;
+    candles.value = saved.length > 0 ? saved.slice() : [];
+    rebuildTimeIndex();
+    error.value = null;
+    hasMore.value = savedHasMore;
+    awaitingHistory.value = false;
+    subscribeCurrent();
+    if (!useReplayStore().active) void refreshTail();
+  }
+
+  /** Light tail refresh after a tab restore: keep the saved older history,
+   *  only bring the newest candles (and any gap while the tab was hidden)
+   *  up to date. */
+  async function refreshTail(): Promise<void> {
+    const mySeq = loadSeq;
+    const wantInstrument = instrument.value;
+    const wantTimeframe = timeframe.value;
+    try {
+      const data = await fetchCandles(wantInstrument, wantTimeframe, 300);
+      if (mySeq !== loadSeq) return;
+      if (instrument.value !== wantInstrument || timeframe.value !== wantTimeframe) return;
+      if (data.length === 0) return;
+      candles.value = mergeCandles(candles.value, data);
+      rebuildTimeIndex();
+    } catch {
+      // the live stream keeps running — the next tick/resync catches up
+    }
+  }
+
   function init(): void {
     // Kick off history load + subscription; the seeding in subscribeCurrent
     // uses the freshly loaded history (server feed also subscribes on open).
@@ -669,6 +736,8 @@ export const useMarketStore = defineStore("market", () => {
     destroy,
     setInstrument,
     setTimeframe,
+    setView,
+    restoreView,
     loadHistory,
     loadMore,
     extendReplayForward,
