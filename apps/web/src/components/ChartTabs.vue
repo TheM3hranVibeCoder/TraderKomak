@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { displayInstrument } from "@traderkomak/shared";
+import { displayInstrument, TIMEFRAME_LABELS, type Timeframe } from "@traderkomak/shared";
 import { useChartTabsStore } from "@/stores/chartTabs";
 
 const tabs = useChartTabsStore();
+
+/** Same TradingView-style labels as the toolbar: 1d/1w/1M render as D/W/M. */
+function tfLabel(tf: Timeframe): string {
+  return TIMEFRAME_LABELS[tf] ?? tf;
+}
 
 function onAuxClick(ev: MouseEvent, id: string, index: number): void {
   // Middle-click closes a secondary tab (browser-tab muscle memory).
@@ -27,12 +32,12 @@ function onAuxClick(ev: MouseEvent, id: string, index: number): void {
           class="tab-main"
           role="tab"
           :aria-selected="tab.id === tabs.activeId"
-          :title="`${displayInstrument(tab.instrument)} · ${tab.timeframe}`"
+          :title="`${displayInstrument(tab.instrument)} · ${tfLabel(tab.timeframe)}`"
           @click="tabs.switchTo(tab.id)"
           @auxclick="onAuxClick($event, tab.id, idx)"
         >
           <span class="tab-symbol">{{ displayInstrument(tab.instrument) }}</span>
-          <span class="tab-tf">{{ tab.timeframe }}</span>
+          <span class="tab-tf">{{ tfLabel(tab.timeframe) }}</span>
         </button>
         <button
           v-if="idx > 0"
