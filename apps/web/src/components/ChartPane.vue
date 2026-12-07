@@ -2467,6 +2467,14 @@ let overlayWheelCb: ((e: WheelEvent) => void) | null = null;
 /** Per-frame overlay re-projection (see recalcFrame). */
 let recalcRaf = 0;
 let recalcDeadline = 0;
+/** True while recalcRectsNow runs from INSIDE a chart-owned paint pass (see
+ *  reprojectBeforePaint). Requesting another paint there would restart the
+ *  pass we are already in — the freshly projected pixels are painted by the
+ *  same frame. */
+let projectingInsidePaint = false;
+/** Dedupe the paint-time projection: the overlay (drawings) and chrome
+ *  (handles/labels) primitives are both drawn in one chart render pass. */
+let paintProjectionPending = false;
 /** While inside this window, recalcFrame keeps polling until all stored
  *  drawings have projected (chart layout after load may lag a few frames). */
 let loadSettleDeadline = 0;
@@ -3830,6 +3838,9 @@ function paintBadge(
 }
 
 function paintChromeLayers(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  // Same paint-time projection as the drawing layer: selection handles and
+  // tags must sit on the freshly painted drawings, never a frame behind.
+  reprojectBeforePaint();
   // Demo + replay are re-projected on every tick, so they are painted
   // OUTSIDE the drag-pan translate (which only covers stale drawing pixels).
   paintReplayLine(ctx, width, height);
@@ -4272,6 +4283,14 @@ function paintDemoPriceTags(ctx: CanvasRenderingContext2D, width: number, height
  *  shift once, then paint the background layers and the drawings in the
  *  order they stacked in the DOM. */
 function paintChartLayers(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  // Project the overlays HERE, in the chart's own paint pass, so every pixel
+  // is computed against the exact price/time scale of THIS frame. The
+  // visible-range callback only fires when the time range changes; wheel
+  // zoom also re-fits the price autoscale on its own schedule, so a
+  // projection taken outside the paint pass could land a frame behind and
+  // drawings visibly shook against the candles during fast zoom (a price
+  // scale drag stopped autoscale and "fixed" it).
+  reprojectBeforePaint();
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, 0, width, height);
@@ -4305,6 +4324,37 @@ watch([sessionPixels, vpPixels, pineBoxPx, pineLabelPx, pineLinePx, rectPixels, 
   adapter?.requestOverlayPaint();
   adapter?.requestChromePaint();
 });
+
+/**
+ * Re-project the overlays immediately before a chart-owned paint pass.
+ *
+ * The drawings are painted as chart primitives, so their pixels must be
+ * computed from the same scales that pass is using. Time-range changes do
+ * re-project synchronously (see visibleCb), but the PRICE autoscale can
+ * settle independently (most visibly during wheel zoom, where the visible
+ * bars change every tick and each change re-fits the price range). A
+ * projection made outside the paint pass could therefore be one frame
+ * stale, so drawings shook vertically against the candles until the user
+ * dragged the price scale (which disables autoscale). Projecting inside
+ * the pass removes that race.
+ *
+ * The overlay and chrome primitives are drawn in the same render pass, so
+ * the second call in a pass is a no-op (cleared on the microtask queue,
+ * after the synchronous render finishes).
+ */
+function reprojectBeforePaint(): void {
+  if (projectingInsidePaint || paintProjectionPending) return;
+  paintProjectionPending = true;
+  projectingInsidePaint = true;
+  try {
+    recalcRectsNow();
+  } finally {
+    projectingInsidePaint = false;
+    queueMicrotask(() => {
+      paintProjectionPending = false;
+    });
+  }
+}
 
 function recalcRects(): void {
   if (recalcRectRaf) return;
@@ -4486,7 +4536,8 @@ function recalcRectsNow(): void {
   computeVpPixels();
   // Sessions + volume profile + pine objects are painted on the chart's own
   // canvas — hand the fresh pixels over (one request, after all three).
-  adapter.requestOverlayPaint();
+  // Inside a paint pass we ARE the paint: requesting one would restart it.
+  if (!projectingInsidePaint) adapter.requestOverlayPaint();
   if (indicators.rsiAdded) refreshPaneHeights();
 
   // Trendlines: endpoints project directly (no min/max — a line keeps its
@@ -4784,7 +4835,7 @@ const buildPolyPixel = (
   }
   setPixels(singlePixels, singleOut);
   // Every drawing pixel just landed — repaint the chart-owned layers.
-  adapter.requestOverlayPaint();
+  if (!projectingInsidePaint) adapter.requestOverlayPaint();
 
   rebuildDemoLines();
   // Visible chart height for the demo tag visibility check
@@ -4951,7 +5002,7 @@ function clearPanShift(): void {
   for (const el of [hitLayerEl.value, singleTimeTagBandEl.value, singlePriceTagBandEl.value]) {
     if (el) el.style.transform = "";
   }
-  adapter?.requestOverlayPaint();
+  if (!projectingInsidePaint) adapter?.requestOverlayPaint();
 }
 
 /** Shift the overlay layers to their exact position under the CURRENT

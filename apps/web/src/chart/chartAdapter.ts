@@ -62,13 +62,14 @@ export interface ChartAdapter {
   /** Pin the right price scale to its CURRENT range while a panel/rail slide
    *  re-sizes the chart on every frame. Autoscale is derived from the visible
    *  bars, so any width change would re-fit it — but resizing a sidebar must
-   *  not move the chart at all. The pin lasts past the slide (growing only to
-   *  keep new extremes visible) and is released when the TIME view changes
-   *  (pan, zoom, a new dataset), never because the pane changed width.
-   *  No-op when the scale is already frozen (replay, manual scaling). */
+   *  not move the chart at all. The pin stays EXACTLY where it was for the
+   *  whole slide and is released when the TIME view changes (pan, zoom, a new
+   *  dataset), never because the pane changed width. No-op when the scale is
+   *  already frozen (replay, manual scaling). */
   holdPriceScale(): void;
-  /** End-of-slide check: keep the pinned range unless the (now wider) view
-   *  revealed bars outside it, in which case grow it to fit them. */
+  /** End-of-slide check: keep the pinned range untouched (a width change must
+   *  never move the price scale) and refresh the hold's anchors so the width
+   *  change is not mistaken for a user zoom. */
   settlePriceScale(): void;
   /** Replay only: the price scale is frozen, so panning / zooming / lazy-loading
    *  into a different price regime left every candle outside the pinned range —
@@ -290,26 +291,14 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
   /** Bar spacing (px per bar) when the hold was taken: a width change keeps
    *  it (fewer bars fit), a zoom changes it. */
   let priceHoldSpacing = 0;
-  /** rAF of a grow-only settle glide (see settlePriceScale). */
-  let priceAnimRaf: number | null = null;
-  let priceAnimating = false;
   let holdEndQueued = false;
   /** Microtask of a pending replay price refit (see refitPriceToVisible). */
   let replayRefitQueued = false;
-
-  function cancelPriceAnim(): void {
-    if (priceAnimRaf !== null) {
-      cancelAnimationFrame(priceAnimRaf);
-      priceAnimRaf = null;
-    }
-    priceAnimating = false;
-  }
 
   function resetPriceHoldState(): void {
     priceHold = null;
     priceHoldTo = null;
     priceHoldSpacing = 0;
-    cancelPriceAnim();
   }
 
   /** End the hold and hand the scale back to autoscale. Only meaningful when
@@ -326,7 +315,7 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
    *  set a range) after a slide pinned it. Such a range belongs to the user:
    *  the hold must be dropped WITHOUT re-enabling autoscale. */
   function priceRangeMovedManually(): boolean {
-    if (!priceHold || priceAnimating || dead) return false;
+    if (!priceHold || dead) return false;
     const r = chart.priceScale("right").getVisibleRange();
     if (!r) return false;
     const span = Math.max(Math.abs(priceHold.to - priceHold.from), 1e-9);
@@ -368,52 +357,29 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     return { from: lo, to: hi };
   }
 
-  /** Glide the pinned range to `target` (~200ms) and keep holding it. */
-  function glidePriceHoldTo(target: { from: number; to: number }): void {
-    if (dead) return;
-    const ps = chart.priceScale("right");
-    const from = priceHold ?? target;
-    priceHold = target;
-    ps.setAutoScale(false);
-    priceAnimating = true;
-    const t0 = performance.now();
-    const dur = 200;
-    const step = () => {
-      priceAnimRaf = null;
-      if (dead) {
-        priceAnimating = false;
-        return;
-      }
-      const k = Math.min(1, (performance.now() - t0) / dur);
-      const e = 1 - Math.pow(1 - k, 3);
-      if (k >= 1) {
-        priceAnimating = false;
-        ps.setVisibleRange(target);
-        return;
-      }
-      ps.setVisibleRange({
-        from: from.from + (target.from - from.from) * e,
-        to: from.to + (target.to - from.to) * e,
-      });
-      priceAnimRaf = requestAnimationFrame(step);
-    };
-    priceAnimRaf = requestAnimationFrame(step);
-  }
-
-  /** While pinned, keep the range covering the visible data — grow only, so a
-   *  tick can never move the scale, but a new extreme is never clipped. */
+  /** While pinned, keep the LIVE candle's extremes visible — grow only, so a
+   *  tick can never move the scale, but the newest extreme is never clipped.
+   *  Only the live (last) bar is considered: after a panel close a pinned
+   *  range may not include some OLDER bars revealed at the left edge, and
+   *  growing for them would move the scale exactly like the slide used to.
+   *  A pan/zoom releases the pin and autoscale fits everything again. */
   function growPriceHoldToVisibleData(): void {
-    if (!priceHold || priceAnimating || dead) return;
+    if (!priceHold || dead) return;
     if (priceRangeMovedManually()) {
       resetPriceHoldState();
       return;
     }
-    const rest = restingPriceRange();
-    if (!rest) return;
-    if (rest.from >= priceHold.from && rest.to <= priceHold.to) return;
+    const live = lastData[lastData.length - 1];
+    if (!live) return;
+    // Scrolled away from the live edge: its range is not on screen, so it
+    // must not touch the visible scale.
+    const lr = chart.timeScale().getVisibleLogicalRange();
+    const liveIndex = lastData.length - 1;
+    if (lr && (liveIndex < Math.floor(lr.from) - 1 || liveIndex > Math.ceil(lr.to) + 1)) return;
+    if (live.low >= priceHold.from && live.high <= priceHold.to) return;
     priceHold = {
-      from: Math.min(priceHold.from, rest.from),
-      to: Math.max(priceHold.to, rest.to),
+      from: Math.min(priceHold.from, live.low),
+      to: Math.max(priceHold.to, live.high),
     };
     chart.priceScale("right").setVisibleRange(priceHold);
   }
@@ -1221,14 +1187,6 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
       if (dead) return;
       const ps = chart.priceScale("right");
       if (priceHold) {
-        // A new slide interrupted a settle glide: stop it and pin whatever is
-        // on screen right now.
-        if (priceAnimating) {
-          cancelPriceAnim();
-          const r = ps.getVisibleRange();
-          if (r) priceHold = { from: r.from, to: r.to };
-          return;
-        }
         // The user scaled the price axis since the last slide — that range is
         // theirs; don't overwrite it with the stale pinned one.
         if (priceRangeMovedManually()) resetPriceHoldState();
@@ -1257,33 +1215,29 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
         resetPriceHoldState();
         return;
       }
-      cancelPriceAnim();
-      const rest = restingPriceRange();
-      if (!rest) return;
-      const from = priceHold;
-      // The pinned range already covers everything on screen. That is the
-      // normal case (a panel takes width away, so fewer/smaller bars are
-      // visible): do nothing at all — the chart must not move.
-      if (rest.from >= from.from && rest.to <= from.to) return;
-      // Widening can reveal bars whose extremes lie outside the pinned range
-      // (e.g. the app was opened with a panel already open). Grow the hold
-      // just enough to fit them — never shrink it — with a short glide so the
-      // new bars don't pop in clipped.
-      glidePriceHoldTo({
-        from: Math.min(from.from, rest.from),
-        to: Math.max(from.to, rest.to),
-      });
+      // The pinned range stays EXACTLY as it was. A panel/rail slide only
+      // changes how much of the chart is visible, never the price scale: the
+      // first close used to grow the range once (and glide to it) so the newly
+      // revealed older bars fit, which read as the chart "rescaling" after the
+      // panel had already finished sliding. Keep the scale frozen instead —
+      // older bars at the far-left edge may sit outside it until the next
+      // pan/zoom, which hands the scale back to autoscale and refits normally.
+      // Refresh the hold anchors so the width-only change is not mistaken for
+      // a user zoom (bar spacing is constant across a slide).
+      const lr = chart.timeScale().getVisibleLogicalRange();
+      priceHoldTo = lr ? lr.to : priceHoldTo;
+      priceHoldSpacing = chart.timeScale().options().barSpacing;
     },
 
     refitPriceToVisible(): void {
-      if (dead || replayRefitQueued || priceAnimating) return;
+      if (dead || replayRefitQueued) return;
       // The visible-range subscription fires inside LWC's own render pass, so
       // a scale change must land after it (same reason scheduleEndPriceHold
       // defers). Coalesces the many pan/zoom/data notifications per frame.
       replayRefitQueued = true;
       queueMicrotask(() => {
         replayRefitQueued = false;
-        if (dead || priceAnimating) return;
+        if (dead) return;
         const rest = restingPriceRange();
         if (!rest) return;
         const ps = chart.priceScale("right");
