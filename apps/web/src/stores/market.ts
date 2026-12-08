@@ -151,8 +151,30 @@ function desiredStreamKind(instrument: string): StreamKind {
   return "off";
 }
 
-export const useMarketStore = defineStore("market", () => {
-  const instrument = ref<string>(loadPersistedInstrument());
+/** A flat candle (o=h=l=c) is a synthesized carry-forward (zero-tick bucket
+ *  or lull filler), not real streamed market data. */
+function isFlatCandle(c: Candle): boolean {
+  return c.high === c.low && c.open === c.close && c.high === c.close;
+}
+
+/** Merge two views of the SAME still-forming bucket. While a bucket is open
+ *  its true high can only rise and its true low can only fall, so the wider
+ *  extremes always win; the close follows the newest observation and the
+ *  open the earliest real one. This matters after a hidden tab: the resumed
+ *  live aggregator only saw the ticks since the pause, so letting it replace
+ *  the history candle wholesale shrank/erased a wick the REST snapshot had
+ *  already restored (the "wick disappears a second later" bug). */
+export function mergeInProgressCandle(prev: Candle, next: Candle): Candle {
+  return {
+    time: next.time,
+    open: isFlatCandle(prev) ? next.open : prev.open,
+    high: Math.max(prev.high, next.high),
+    low: Math.min(prev.low, next.low),
+    close: next.close,
+  };
+}
+
+export const useMarketStore = defineStore("market", () => {  const instrument = ref<string>(loadPersistedInstrument());
   const timeframe = ref<Timeframe>(loadPersistedTimeframe());
   const candles = ref<Candle[]>([]);
   const status = ref<WsStatus>("connecting");
@@ -160,6 +182,47 @@ export const useMarketStore = defineStore("market", () => {
   const isLoading = ref(false);
   const isLoadingMore = ref(false);
   const hasMore = ref(true);
+
+  /** >0 while a REST tail/reconnect sync is in flight. Live frames that would
+   *  jump more than one bucket from the stored tail are held back (see
+   *  onCandle): after a pause the resumed aggregator's first tick is far
+   *  ahead of the last stored candle, and painting it immediately drew one
+   *  giant candle spanning the whole outage until the sync landed. */
+  let liveSyncDepth = 0;
+  /** First time a far-ahead live tick was seen after the tail went stale.
+   *  Used to bound the anti-bridge hold so a broken REST source can never
+   *  freeze the chart. */
+  let farHoldStartedAt = 0;
+  let lastFarRetryAt = 0;
+  const FAR_HOLD_MS = 6000;
+
+  /** While true, live frames are ignored. Set when a hidden/offline tab comes
+   *  back, cleared when the fresh REST window lands. The resumed aggregator's
+   *  first frame re-closes the pre-pause bucket with a post-pause price, which
+   *  painted one giant candle spanning the whole move until the resync
+   *  overwrote it — the exact flash users see on returning to the tab. The
+   *  timer is only a safety valve so a broken REST source can't freeze live
+   *  updates forever. */
+  let resumeHold = false;
+  let resumeHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  const RESUME_HOLD_MAX_MS = 10_000;
+
+  function holdLiveUntilResync(): void {
+    resumeHold = true;
+    if (resumeHoldTimer) clearTimeout(resumeHoldTimer);
+    resumeHoldTimer = setTimeout(() => {
+      resumeHoldTimer = null;
+      resumeHold = false;
+    }, RESUME_HOLD_MAX_MS);
+  }
+
+  function releaseLiveHold(): void {
+    resumeHold = false;
+    if (resumeHoldTimer) {
+      clearTimeout(resumeHoldTimer);
+      resumeHoldTimer = null;
+    }
+  }
 
   // Map time → index for O(1) update-or-append. Maintained INCREMENTALLY
   // by the writers below (replace/prepend/append/truncate) instead of a
@@ -198,6 +261,11 @@ export const useMarketStore = defineStore("market", () => {
   );
 
   let lastWsStatus: WsStatus = "offline";
+  /** A drop was seen. Some streams emit "reconnecting" then an intermediate
+   *  "connecting" before finally "connected" (OANDA/cTrader do this), which
+   *  hid the reconnecting→connected edge and skipped the missed-candle
+   *  backfill. Latch the drop and clear it on the next successful connect. */
+  let resyncPending = false;
   /** No-op stream for pairs with no browser-direct source (see
    *  desiredStreamKind): instantly "offline" with a clear error, zero
    *  sockets — the market server must never be dialed for these. */
@@ -236,12 +304,16 @@ export const useMarketStore = defineStore("market", () => {
       onStatus: (s) => {
         status.value = s;
         if (s === "connected" || s === "reconnecting") error.value = null;
-        // Connection restored after a drop (internet blip, mobile sleep):
-        // the stream resumes from NOW, so the candles missed while offline
-        // must be re-fetched from the provider and merged — otherwise the
-        // chart shows a gap/jump at the junction. The snapshot alone can't
-        // always fill it (the server session may have missed them too).
-        if (s === "connected" && lastWsStatus === "reconnecting") {
+        // Connection restored after a drop (internet blip, timeout, mobile
+        // sleep): the stream resumes from NOW, so the candles missed while
+        // offline must be re-fetched from the provider and merged — otherwise
+        // the chart keeps a gap at the junction and the live candle restarts
+        // from a partial OHLC. Latch the drop because some streams insert a
+        // "connecting" status between "reconnecting" and "connected".
+        if (s === "reconnecting") resyncPending = true;
+        if (s === "connected" && (resyncPending || lastWsStatus === "reconnecting")) {
+          resyncPending = false;
+          holdLiveUntilResync();
           void resyncVisible();
         }
         lastWsStatus = s;
@@ -261,6 +333,31 @@ export const useMarketStore = defineStore("market", () => {
         // Live ticks before history lands would create a lonely candle at the
         // wrong price context; drop them too.
         if (awaitingHistory.value) return;
+        // Returning from a background tab / reconnect: drop live frames until
+        // the REST window has replaced the pre-pause tail. Otherwise the first
+        // resumed frame rewrites the old bucket's close and draws a giant bar.
+        if (resumeHold) return;
+        // A live tick more than one bucket past the stored tail means buckets
+        // are missing (tab pause / outage / a REST snapshot that lagged the
+        // live edge). Appending it would leave a hole in the series, and an
+        // update for the stale bucket would rewrite the pre-pause close to the
+        // post-pause price (one giant bar). Fetch the missing buckets and hold
+        // the tick; give up after FAR_HOLD_MS so a persistent REST failure
+        // cannot freeze the chart forever.
+        const farNow = isFarFromTail(candle);
+        if (farNow) {
+          if (farHoldStartedAt === 0) farHoldStartedAt = performance.now();
+          if (liveSyncDepth > 0 || performance.now() - farHoldStartedAt < FAR_HOLD_MS) {
+            if (liveSyncDepth === 0 && performance.now() - lastFarRetryAt > 1500) {
+              lastFarRetryAt = performance.now();
+              void resyncVisible();
+            }
+            return;
+          }
+          farHoldStartedAt = 0; // fallback: show the live tick, don't freeze
+        } else {
+          farHoldStartedAt = 0;
+        }
         applyCandle(candle, closed);
       },
       onError: (msg) => {
@@ -279,12 +376,6 @@ export const useMarketStore = defineStore("market", () => {
     return ws;
   }
 
-  /** A flat candle (o=h=l=c) is a synthesized carry-forward (zero-tick bucket
-   *  or lull filler), not real streamed market data. */
-  function isFlat(c: Candle): boolean {
-    return c.high === c.low && c.open === c.close && c.high === c.close;
-  }
-
   function mergeCandles(base: Candle[], incoming: Candle[]): Candle[] {
     const map = new Map<number, Candle>();
     for (const c of base) if (isSaneCandle(c)) map.set(c.time, { ...c });
@@ -294,7 +385,7 @@ export const useMarketStore = defineStore("market", () => {
       // Never let a synthesized flat candle degrade a locally streamed candle
       // that carries real price movement (WS reconnect snapshots from a
       // freshly recreated server session are often full of these).
-      if (existing && isFlat(c) && !isFlat(existing)) continue;
+      if (existing && isFlatCandle(c) && !isFlatCandle(existing)) continue;
       map.set(c.time, { ...c });
     }
     return [...map.values()].sort((a, b) => a.time - b.time);
@@ -312,6 +403,16 @@ export const useMarketStore = defineStore("market", () => {
     if (day === 5 && h >= 21) return true;
     if (day === 0 && h < 22) return true;
     return false;
+  }
+
+  /** True when a live candle would jump more than one bucket past the stored
+   *  tail — i.e. it belongs to a resumed feed far ahead of the visible series,
+   *  not to normal streaming. */
+  function isFarFromTail(candle: Candle): boolean {
+    const last = candles.value[candles.value.length - 1];
+    if (!last) return false;
+    const tfSec = TIMEFRAME_SECONDS[timeframe.value] ?? 60;
+    return candle.time - last.time > tfSec;
   }
 
   function applyCandle(candle: Candle, closed: boolean): void {
@@ -333,12 +434,15 @@ export const useMarketStore = defineStore("market", () => {
       // Same guard as mergeCandles: a flat synthetic must not overwrite a
       // candle that was built from real streamed ticks.
       const existing = candles.value[idx]!;
-      if (isFlat(candle) && !isFlat(existing)) {
+      if (isFlatCandle(candle) && !isFlatCandle(existing)) {
         void closed;
         return;
       }
-      // Update active candle in place.
-      candles.value[idx] = { ...candle };
+      // Update active candle in place. A live aggregator that was seeded
+      // before a tab pause only knows the ticks it received since resuming,
+      // so its OHLC can be NARROWER than the authoritative bucket already in
+      // the store — never let that shrink a wick or collapse the body.
+      candles.value[idx] = mergeInProgressCandle(existing, candle);
       // Force reactivity when updating same index.
       candles.value = [...candles.value];
     } else {
@@ -629,6 +733,7 @@ export const useMarketStore = defineStore("market", () => {
     const mySeq = loadSeq;
     const wantInstrument = instrument.value;
     const wantTimeframe = timeframe.value;
+    liveSyncDepth++;
     try {
       const data = await fetchCandles(wantInstrument, wantTimeframe, 300);
       if (mySeq !== loadSeq) return;
@@ -638,6 +743,8 @@ export const useMarketStore = defineStore("market", () => {
       rebuildTimeIndex();
     } catch {
       // the live stream keeps running — the next tick/resync catches up
+    } finally {
+      liveSyncDepth--;
     }
   }
 
@@ -661,19 +768,27 @@ export const useMarketStore = defineStore("market", () => {
     const wantInstrument = instrument.value;
     const wantTimeframe = timeframe.value;
     resyncing = true;
+    liveSyncDepth++;
     try {
       let data = await fetchCandles(wantInstrument, wantTimeframe, HISTORY_COUNT);
       if (!data.length || mySeq !== loadSeq) return;
       if (instrument.value !== wantInstrument || timeframe.value !== wantTimeframe) return;
-      // A REST snapshot can LAG the live WS stream — not just for the
-      // still-open bucket but for several closed ones (bucket-cache lag).
-      // Keep OUR open candle's fresher OHLC on a time match, and keep EVERY
-      // local candle newer than the fetched tail: dropping them erased the
-      // last live candles on tab return (they only came back after a
-      // timeframe switch refetched the true tail).
+      // A REST snapshot can LAG the live WS stream for the still-open
+      // bucket, so keep OUR fresher close. But it is also the only source for
+      // the ticks the hidden tab missed — adopt its wider high/low (and its
+      // true open) instead of discarding the row outright, or a wick formed
+      // while the tab was hidden never comes back.
       const lastExisting = candles.value[candles.value.length - 1];
       const lastIncoming = data[data.length - 1];
+      let keepLive: Candle | null = null;
       if (lastExisting && lastIncoming && lastIncoming.time === lastExisting.time) {
+        keepLive = {
+          time: lastExisting.time,
+          open: lastIncoming.open,
+          high: Math.max(lastExisting.high, lastIncoming.high),
+          low: Math.min(lastExisting.low, lastIncoming.low),
+          close: lastExisting.close,
+        };
         data = data.slice(0, -1);
       }
       const tfSec = TIMEFRAME_SECONDS[wantTimeframe as keyof typeof TIMEFRAME_SECONDS] ?? 60;
@@ -694,12 +809,24 @@ export const useMarketStore = defineStore("market", () => {
       let merged = mergeCandles(base, data);
       const newerLocal = candles.value.filter((c) => c.time > incomingLastTime);
       if (newerLocal.length > 0) merged = mergeCandles(merged, newerLocal);
+      // Re-apply the unioned open bucket (it was stripped from `data`, so
+      // newerLocal only carried the stale pre-pause copy).
+      if (keepLive) merged = mergeCandles(merged, [keepLive]);
       candles.value = merged;
       rebuildTimeIndex();
+      // Priming the live aggregator with the authoritative tail lets it
+      // continue the real partial bucket after a long pause instead of
+      // rebuilding the open candle from the first tick it happens to receive.
+      const tail = candles.value[candles.value.length - 1];
+      if (tail && ws?.seed) ws.seed(tail);
+      // The gap is filled and the aggregator is primed — live frames can be
+      // trusted again.
+      releaseLiveHold();
     } catch {
       // offline / transient — the stream keeps running; try again next focus
     } finally {
       resyncing = false;
+      liveSyncDepth--;
     }
   }
 
@@ -711,10 +838,12 @@ export const useMarketStore = defineStore("market", () => {
     if (document.visibilityState !== "visible") return;
     const replay = useReplayStore();
     if (replay.active) return; // replay manages its own window
+    holdLiveUntilResync();
     void resyncVisible();
   }
 
   function destroy(): void {
+    releaseLiveHold();
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("online", onVisibility);
     if (ws) {
