@@ -2146,6 +2146,13 @@ watch(
     adapter?.setPriceAutoScale(!active);
     adapter?.setLastValueVisible(!active);
     if (!active) {
+      // A session that ends mid-gesture must not leave the scale thawed for
+      // the next one.
+      replayScaleThawed = false;
+      if (replayScaleFreezeTimer !== null) {
+        clearTimeout(replayScaleFreezeTimer);
+        replayScaleFreezeTimer = null;
+      }
       // Exiting replay reloads the live chart: while replaying, live candles
       // kept appending at "now" while the view showed the cut — the array
       // held two regions with a huge time gap, which rendered as one giant
@@ -2154,6 +2161,63 @@ watch(
     }
   }
 );
+
+/** Replay freezes the price scale so candles never move on their own while
+ *  stepping. That freeze is hostile DURING a user pan/zoom: re-fitting the
+ *  frozen range from the visible-range callback lands a frame AFTER the
+ *  candles were already painted, so on weak/no-GPU laptops (and at pinch
+ *  zoom) the candles visibly jump up and down under the drag. Hand the scale
+ *  back to Lightweight Charts' own autoscale for the length of the gesture —
+ *  it fits inside the same paint, perfectly in sync with the candles — then
+ *  freeze again at whatever range it settled on. */
+function beginReplayScaleGesture(): void {
+  if (!replay.active || !adapter) return;
+  // A range the user dragged on the price axis is theirs: panning/zooming
+  // must not hand the scale back to autoscale (that snapped their Y position
+  // away). No refit runs during a manual range, so there is no shake either.
+  if (adapter.hasManualPriceScale()) return;
+  replayScaleThawed = true;
+  adapter.setPriceAutoScale(true);
+}
+
+function scheduleReplayScaleFreeze(delay: number): void {
+  if (replayScaleFreezeTimer !== null) clearTimeout(replayScaleFreezeTimer);
+  replayScaleFreezeTimer = window.setTimeout(() => {
+    replayScaleFreezeTimer = null;
+    if (!replayScaleThawed || pointerHeld) return; // the pointerup decides
+    replayScaleThawed = false;
+    if (replay.active) adapter?.setPriceAutoScale(false);
+  }, delay);
+}
+
+function endReplayScaleGesture(): void {
+  if (replayScaleThawed) scheduleReplayScaleFreeze(60);
+}
+
+/** Vertical body drag in replay. LWC pans only TIME when the chart body is
+ *  dragged with a mouse, so on the frozen replay scale a vertical drag did
+ *  nothing — the chart felt locked in Y. Shifting the price range by the
+ *  pointer's vertical delta makes the body drag move the chart in Y exactly
+ *  like the price axis does, and the shifted range becomes the user's range
+ *  (so no refit snaps it back). */
+let replayVDrag: { lastY: number; paneH: number } | null = null;
+
+function onReplayVDragMove(e: PointerEvent): void {
+  if (!replayVDrag) return;
+  const dy = e.clientY - replayVDrag.lastY;
+  if (dy === 0) return;
+  replayVDrag.lastY = e.clientY;
+  // The range is user-chosen from here on: no autoscale, and the pointerup
+  // must not re-freeze/anchor it.
+  replayScaleThawed = false;
+  adapter?.panPriceByPixels(dy, replayVDrag.paneH);
+}
+
+function endReplayVDrag(): void {
+  if (!replayVDrag) return;
+  replayVDrag = null;
+  window.removeEventListener("pointermove", onReplayVDragMove);
+}
 
 /** Exit replay: fetch the live window WHILE the replay view is still
  *  frozen, then reveal it — exiting directly would first show the gapped
@@ -2460,7 +2524,7 @@ let dataCb: (() => void) | null = null;
 let visibilityRecalcCb: (() => void) | null = null;
 let lazyThrottled = false;
 let interactionEl: HTMLElement | null = null;
-let interactCb: (() => void) | null = null;
+let interactCb: ((e: Event) => void) | null = null;
 /** Wheel-forwarding over drawing overlays (see onOverlayWheel). */
 let overlayWheelEl: HTMLElement | null = null;
 let overlayWheelCb: ((e: WheelEvent) => void) | null = null;
@@ -2479,8 +2543,12 @@ let paintProjectionPending = false;
  *  drawings have projected (chart layout after load may lag a few frames). */
 let loadSettleDeadline = 0;
 let pointerHeld = false;
+/** Replay only: the frozen price scale is temporarily handed back to
+ *  autoscale while the user pans/zooms (see beginReplayScaleGesture). */
+let replayScaleThawed = false;
+let replayScaleFreezeTimer: number | null = null;
 let pointerDownEl: HTMLElement | null = null;
-let pointerDownCb: (() => void) | null = null;
+let pointerDownCb: ((e: PointerEvent) => void) | null = null;
 let pointerUpCb: (() => void) | null = null;
 let chartMouseDownEl: HTMLElement | null = null;
 let chartMouseDownCb: ((e: MouseEvent) => void) | null = null;
@@ -4134,7 +4202,14 @@ const REPLAY_VEIL_LIGHT: readonly [string, string] = ["rgba(132, 142, 162, 0.30)
 const REPLAY_VEIL_DARK: readonly [string, string] = ["rgba(6, 10, 22, 0.60)", "rgba(9, 14, 28, 0.34)"];
 
 function paintReplayLine(ctx: CanvasRenderingContext2D, width: number, height: number): void {
-  const x = replayVlX.value;
+  // Project at PAINT time, like the drawings (reprojectBeforePaint): a pinch
+  // zoom re-scales the bar grid, and a position computed a frame earlier left
+  // the line drifting from the candles on touch devices.
+  const replayT = replay.picking ? pickTime.value : replay.cutoff;
+  const cx = replay.active && replayT !== null && adapter ? adapter.timeToX(replayT) : null;
+  // The cut KEEPS the picked candle and hides everything after it, so the
+  // boundary sits AFTER that candle's slot (half a bar right of its center).
+  const x = cx === null ? null : cx + adapter!.barSpacing() / 2;
   if (!replay.active || !replay.picking || x === null) return;
   ctx.save();
   ctx.beginPath();
@@ -4843,10 +4918,20 @@ const buildPolyPixel = (
     demoChartH.value = containerRef.value.clientHeight - axisBottomH.value;
   }
 
-  // Replay vertical line position
+  // Replay vertical line position. The cut KEEPS the picked candle and hides
+  // everything after it, so the line must sit on the boundary AFTER that
+  // candle's slot (half a bar right of its center). Drawing it on the center
+  // left the last candle sticking out past the line — barely visible at
+  // desktop bar widths, obvious on a phone after a pinch zoom.
+  // This stored value only drives the repaint watcher: paintReplayLine
+  // re-projects at paint time so the line can never trail the candles.
   const replayT = replay.picking ? pickTime.value : replay.cutoff;
-  replayVlX.value = replay.active && replayT !== null ? (ad.timeToX(replayT) ?? null) : null;
-
+  if (replay.active && replayT !== null) {
+    const cx = ad.timeToX(replayT);
+    replayVlX.value = cx === null ? null : cx + ad.barSpacing() / 2;
+  } else {
+    replayVlX.value = null;
+  }
   // Replay price tag: the close of the last visible candle, rendered on the
   // price scale directly UNDER the live price label (the series ends there,
   // so LWC's own label sits at the same price).
@@ -6675,8 +6760,12 @@ onMounted(async () => {
     // Replay freezes the price scale; a pan/zoom/lazy-load into another price
     // regime must refit it or the candles sit outside the pinned range and
     // the pane looks blank. A step or a resize keeps the visible bars, so
-    // this never moves a frozen scale on its own.
-    if (replay.active && performance.now() - lastChartResizeAt > 400) adapter?.refitPriceToVisible();
+    // this never moves a frozen scale on its own. Never while a gesture has
+    // the scale thawed (autoscale already fits it in-pass — see
+    // beginReplayScaleGesture).
+    if (replay.active && !replayScaleThawed && performance.now() - lastChartResizeAt > 400) {
+      adapter?.refitPriceToVisible();
+    }
     if (lazyThrottled) return;
     if (range.from > 15) return;
     if (market.isLoading || market.isLoadingMore || !market.hasMore) return;
@@ -6696,7 +6785,9 @@ onMounted(async () => {
     updateAxisSizes();
     // A full commit can replace the visible candles in place (TF switch,
     // replay cut, lazy-load) without the logical range moving.
-    if (replay.active && performance.now() - lastChartResizeAt > 400) adapter?.refitPriceToVisible();
+    if (replay.active && !replayScaleThawed && performance.now() - lastChartResizeAt > 400) {
+      adapter?.refitPriceToVisible();
+    }
     // Coalesced through recalcRects' rAF. NOTE: no settle-deadline
     // extension here — routine tail ticks must not keep the per-frame
     // settle loop alive; only full history commits extend it (a
@@ -6720,10 +6811,16 @@ onMounted(async () => {
   // Vertical drags & pinch-zoom change the PRICE scale without firing the
   // time-range callback — track pointer/wheel directly for instant reposition.
   const el = containerRef.value;
-  const onInteract = () => {
+  const onInteract = (e: Event) => {
     updateBadgePosition();
     recalcRects();
     extendRecalcFrames(250);
+    // Wheel = zoom. Thaw the replay scale for the gesture and freeze it again
+    // once the wheel goes quiet (see beginReplayScaleGesture).
+    if (e.type === "wheel" && isInChartArea(e as WheelEvent)) {
+      beginReplayScaleGesture();
+      scheduleReplayScaleFreeze(220);
+    }
   };
   el.addEventListener("pointermove", onInteract, { passive: true });
   el.addEventListener("pointerdown", onInteract, { passive: true });
@@ -6777,21 +6874,54 @@ onMounted(async () => {
   // While any button is held over the chart (pan drag, price-axis scale
   // drag), re-project overlays EVERY frame so they stay glued to the canvas
   // render instead of trailing it by a frame on coarse timeframes.
-  const onPointerDown = () => {
+  const onPointerDown = (e: PointerEvent) => {
     pointerHeld = true;
+    // A press on the chart BODY is a pan (or a drawing/replay drag): thaw the
+    // replay scale so the fit happens in-pass instead of a frame late. A press
+    // on the price/time axis is a manual scale drag — LWC turns autoscale off
+    // there and it must stay off. Drawing tools and replay picking don't move
+    // the view, so leave them frozen.
+    if (drawingsStore.activeTool === "cursor" && !replay.picking && isInChartArea(e)) {
+      beginReplayScaleGesture();
+      // Lightweight Charts only pans TIME when the body is dragged; in replay
+      // the frozen scale therefore felt locked vertically ("X moves, Y does
+      // not"). Treat a vertical body drag as a price-scale drag too. Only a
+      // press on the chart canvas starts one — drawings, demo lines and the
+      // replay tag have their own hit layers, and the axis keeps its own
+      // gesture.
+      if (
+        replay.active &&
+        e.pointerType !== "touch" && // touch already pans Y via LWC's vertTouchDrag
+        !replayVDrag &&
+        (e.target as HTMLElement | null)?.tagName === "CANVAS" &&
+        containerRef.value
+      ) {
+        const paneH = containerRef.value.clientHeight - axisBottomH.value;
+        if (paneH > 0) {
+          replayVDrag = { lastY: e.clientY, paneH };
+          window.addEventListener("pointermove", onReplayVDragMove, { passive: true });
+        }
+      }
+    }
     extendRecalcFrames(300);
   };
   const onPointerUp = () => {
     pointerHeld = false;
+    endReplayVDrag();
     // Pan ended: drop the compositor shift and re-project exact pixels for
     // the final range SYNCHRONOUSLY (clearing without projecting would show
     // one frame at pre-pan pixels), then keep the settle window fresh.
     clearPanShift();
     recalcRectsNow();
     extendRecalcFrames(200);
+    // Freeze the replay scale at the range the pan/zoom settled on.
+    endReplayScaleGesture();
   };
   el.addEventListener("pointerdown", onPointerDown, { passive: true });
   window.addEventListener("pointerup", onPointerUp, { passive: true });
+  // A cancelled pointer (touch interrupted, window loses the gesture) must end
+  // the held state too — otherwise a replay scale stays thawed for good.
+  window.addEventListener("pointercancel", onPointerUp, { passive: true });
   pointerDownEl = el;
   pointerDownCb = onPointerDown;
   pointerUpCb = onPointerUp;
@@ -7412,10 +7542,15 @@ onBeforeUnmount(() => {
   if (countdownTimer) clearInterval(countdownTimer);
   stopHold();
   stopPickingListeners();
+  endReplayVDrag();
   demoLineDrag = null;
   if (replayTimer) {
     clearInterval(replayTimer);
     replayTimer = null;
+  }
+  if (replayScaleFreezeTimer !== null) {
+    clearTimeout(replayScaleFreezeTimer);
+    replayScaleFreezeTimer = null;
   }
   if (interactionEl && interactCb) {
     interactionEl.removeEventListener("pointermove", interactCb);
@@ -7444,6 +7579,7 @@ onBeforeUnmount(() => {
   }
   if (pointerUpCb) {
     window.removeEventListener("pointerup", pointerUpCb);
+    window.removeEventListener("pointercancel", pointerUpCb);
   }
   if (paneCtxEl && paneCtxCb) {
     paneCtxEl.removeEventListener("contextmenu", paneCtxCb as AnyListener);

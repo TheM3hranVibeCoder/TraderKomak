@@ -38,6 +38,8 @@ export interface ChartAdapter {
   priceScaleWidth(): number;
   /** Exact time-scale height, from the chart API. */
   timeScaleHeight(): number;
+  /** Current bar spacing (CSS px between bar centers). */
+  barSpacing(): number;
   setData(candles: Candle[]): void;
   /** Ascending UNIX seconds of EVERY bar the caller knows about for the
    *  current series — a superset of setData's array, which replay truncates
@@ -78,6 +80,14 @@ export interface ChartAdapter {
    *  or a panel slide keeps the visible bars unchanged, so a frozen scale still
    *  never moves. */
   refitPriceToVisible(): void;
+  /** True while the frozen scale shows a range the USER dragged on the price
+   *  axis. That range wins over every automatic refit (and must not be thawed
+   *  by a pan/zoom gesture) until replay ends or the visible candles leave it. */
+  hasManualPriceScale(): boolean;
+  /** Replay only: drag the frozen price scale by a vertical pixel delta
+   *  (dragging the chart body up/down moves the chart in Y, like the price
+   *  axis does). The moved range becomes the user's manual range. */
+  panPriceByPixels(dy: number, paneHeight: number): void;
   /** Invert the price scale (TradingView Ctrl+I): high prices at the
    *  bottom. Price<->pixel conversion follows, so candles, indicators,
    *  drawings and every overlay stay attached. */
@@ -294,6 +304,25 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
   let holdEndQueued = false;
   /** Microtask of a pending replay price refit (see refitPriceToVisible). */
   let replayRefitQueued = false;
+  /** Price range the frozen replay scale is expected to show — written by
+   *  setPriceAutoScale / refitPriceToVisible. A different range means the
+   *  USER dragged the price axis; their range must then win, or the per-tick
+   *  refit snapped the scale back under their finger (the replay "shaking"). */
+  let replayScaleAnchored: { from: number; to: number } | null = null;
+  /** Range the user chose by dragging the price axis while replay is frozen.
+   *  It outranks every automatic refit — including after a pan or zoom, which
+   *  used to hand the scale back to autoscale and threw the user's Y position
+   *  away. Released only when replay ends or the visible candles no longer
+   *  intersect it (so panning into another price regime can't blank the pane). */
+  let replayUserPriceRange: { from: number; to: number } | null = null;
+
+  function samePriceRange(
+    a: { from: number; to: number },
+    b: { from: number; to: number }
+  ): boolean {
+    const span = Math.max(Math.abs(a.to - a.from), Math.abs(b.to - b.from), 1e-9);
+    return Math.abs(a.from - b.from) <= span * 1e-6 && Math.abs(a.to - b.to) <= span * 1e-6;
+  }
 
   function resetPriceHoldState(): void {
     priceHold = null;
@@ -355,6 +384,30 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
     }
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return null;
     return { from: lo, to: hi };
+  }
+
+  /** True when the frozen scale is showing a range the user dragged, and that
+   *  range must therefore not be refitted. A fresh axis drag (the range left
+   *  the one we set) is adopted here. A completely disjoint visible range is
+   *  the one exception: refitting then keeps the pane from staying blank. */
+  function manualPriceRangeActive(): boolean {
+    if (dead) return false;
+    const ps = chart.priceScale("right");
+    if (ps.options().autoScale) return false;
+    const cur = ps.getVisibleRange();
+    if (!cur) return false;
+    if (replayScaleAnchored && !samePriceRange(cur, replayScaleAnchored)) {
+      // The range moved without us: the user scaled the price axis.
+      replayUserPriceRange = { from: cur.from, to: cur.to };
+    }
+    replayScaleAnchored = { from: cur.from, to: cur.to };
+    if (!replayUserPriceRange) return false;
+    const rest = restingPriceRange();
+    if (rest && (rest.to < cur.from || rest.from > cur.to)) {
+      replayUserPriceRange = null; // nothing visible inside it → refit once
+      return false;
+    }
+    return true;
   }
 
   /** While pinned, keep the LIVE candle's extremes visible — grow only, so a
@@ -1115,6 +1168,8 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
         // the last ~150 bars plus the standard right margin. A freshly
         // (re)populating 1s buffer simply grows into the window.
         chart.priceScale("right").applyOptions({ autoScale: true });
+        replayScaleAnchored = null;
+        replayUserPriceRange = null;
         chart.timeScale().setVisibleLogicalRange({
           from: lastData.length - 150,
           to: lastData.length + RIGHT_MARGIN_BARS,
@@ -1180,7 +1235,34 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
       // An explicit freeze/unfreeze supersedes a slide hold (replay toggles,
       // symbol changes) — the hold must never outlive it.
       clearPriceHold();
-      chart.priceScale("right").applyOptions({ autoScale: on });
+      const ps = chart.priceScale("right");
+      ps.applyOptions({ autoScale: on });
+      // Freezing adopts the range that is on screen as the baseline; any
+      // later deviation is a manual axis drag. Unfreezing hands the scale
+      // back to autoscale, so neither a baseline nor a user range applies.
+      // A fresh freeze (replay start, timeframe switch) also drops any range
+      // the user had chosen: the series under it is a different one now.
+      replayScaleAnchored = on ? null : (ps.getVisibleRange() ?? null);
+      replayUserPriceRange = null;
+    },
+
+    hasManualPriceScale(): boolean {
+      return replayUserPriceRange !== null;
+    },
+
+    panPriceByPixels(dy: number, paneHeight: number): void {
+      if (dead || !Number.isFinite(dy) || dy === 0 || !(paneHeight > 0)) return;
+      const ps = chart.priceScale("right");
+      const cur = ps.getVisibleRange();
+      if (!cur) return;
+      // Dragging the chart DOWN reveals HIGHER prices (the content follows
+      // the pointer), so the range moves up by that many pixels' worth.
+      const shift = (dy / paneHeight) * (cur.to - cur.from);
+      const next = { from: cur.from + shift, to: cur.to + shift };
+      if (ps.options().autoScale) ps.applyOptions({ autoScale: false });
+      ps.setVisibleRange(next);
+      replayScaleAnchored = next;
+      replayUserPriceRange = next;
     },
 
     holdPriceScale(): void {
@@ -1231,6 +1313,12 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
 
     refitPriceToVisible(): void {
       if (dead || replayRefitQueued) return;
+      const ps = chart.priceScale("right");
+      // The user dragged the price axis after we froze it: that range is
+      // theirs. It survives ticks, pans AND zooms — snapping Y back to the
+      // auto-fit range on the next gesture made the chart feel locked
+      // vertically in replay. Only a view with no candle inside it refits.
+      if (manualPriceRangeActive()) return;
       // The visible-range subscription fires inside LWC's own render pass, so
       // a scale change must land after it (same reason scheduleEndPriceHold
       // defers). Coalesces the many pan/zoom/data notifications per frame.
@@ -1238,15 +1326,18 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
       queueMicrotask(() => {
         replayRefitQueued = false;
         if (dead) return;
+        // Re-check inside the microtask: a drag may have started meanwhile.
+        if (manualPriceRangeActive()) return;
+        const cur = ps.getVisibleRange();
         const rest = restingPriceRange();
         if (!rest) return;
-        const ps = chart.priceScale("right");
-        const cur = ps.getVisibleRange();
         if (cur) {
           const pad = Math.max(Math.abs(cur.to - cur.from), 1e-9) * 0.02;
           if (rest.from >= cur.from - pad && rest.to <= cur.to + pad) return;
         }
         ps.setVisibleRange(rest);
+        replayScaleAnchored = rest;
+        replayUserPriceRange = null;
       });
     },
 
@@ -1398,6 +1489,10 @@ export function createChartAdapter(container: HTMLElement): ChartAdapter {
 
     timeScaleHeight(): number {
       return chart.timeScale().height();
+    },
+
+    barSpacing(): number {
+      return chart.timeScale().options().barSpacing;
     },
 
     setInstrument(instrument: string): void {
