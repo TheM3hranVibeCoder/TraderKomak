@@ -333,6 +333,12 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
         // Live ticks before history lands would create a lonely candle at the
         // wrong price context; drop them too.
         if (awaitingHistory.value) return;
+        // Replay owns a closed historical window: the stream's "now" candles
+        // are days past `dataEnd` (stepping never reveals them), and appending
+        // them leaves the series with a gap the chart draws as two adjacent
+        // regions. Forward data comes from extendReplayForward instead.
+        const replay = useReplayStore();
+        if (replay.active && replay.dataEnd !== null && candle.time > replay.dataEnd) return;
         // Returning from a background tab / reconnect: drop live frames until
         // the REST window has replaced the pre-pause tail. Otherwise the first
         // resumed frame rewrites the old bucket's close and draws a giant bar.
@@ -642,6 +648,13 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
 
   async function setInstrument(next: string): Promise<void> {
     if (next === instrument.value) return;
+    // Replay is anchored to ONE series: its cut time, frozen price scale and
+    // loaded window mean nothing on another symbol, and leaving the session on
+    // made the replay panel/buttons appear over the new, live chart. A manual
+    // symbol switch therefore ends replay (switching TABS goes through
+    // setView, which restores that tab's own replay state instead).
+    const replay = useReplayStore();
+    if (replay.active) replay.exit();
     loadSeq++; // invalidate any in-flight history for the old symbol
     awaitingHistory.value = true; // block stale WS frames for old/new mix
     ensureWs().unsubscribe(); // stop old stream immediately
@@ -764,6 +777,18 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
   let resyncing = false;
   async function resyncVisible(): Promise<void> {
     if (resyncing || awaitingHistory.value) return;
+    // Replay shows a FIXED historical window (e.g. 15m→1m around a cut days
+    // ago). A live-window resync would replace it — the two regions are days
+    // apart, so the "keep only time-connected candles" rule drops the whole
+    // replay series — and then the replay cutoff filters every remaining live
+    // candle out: a blank white chart after zoom/pan. The replay window only
+    // grows through extendReplayForward; a live resync is relevant again once
+    // forward stepping has reached the live edge (dataEnd === null).
+    const replay = useReplayStore();
+    if (replay.active && replay.dataEnd !== null) {
+      releaseLiveHold(); // don't freeze live frames for a resync we skipped
+      return;
+    }
     const mySeq = loadSeq;
     const wantInstrument = instrument.value;
     const wantTimeframe = timeframe.value;
