@@ -224,6 +224,44 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     }
   }
 
+  /**
+   * Lagging-provider guard (OANDA's practice pricing stream under a news
+   * burst — FOMC, CPI, NFP).
+   *
+   * The stream does not die in that case: it backs up and then serves its
+   * queue in order, minutes behind the wall clock. Frames keep arriving, so
+   * no silence watchdog trips and `status` stays "connected" — but every
+   * frame carries an OLD bucket time, so the aggregator rewrote a candle in
+   * the middle of the series while the visible tail sat frozen. That is the
+   * "streaming stopped working during the news" chart.
+   *
+   * Two guards, both provider-agnostic:
+   *  - a frame whose bucket already closed more than STALE_FRAME_MS ago is
+   *    not a live frame → drop it instead of rewriting history;
+   *  - while frames flow but none is current, refresh the tail from REST
+   *    (which stayed current the whole time) so the forming candle keeps
+   *    moving until the provider catches up.
+   */
+  const STALE_FRAME_MS = 120_000;
+  /** Frames seen this recently ⇒ the stream is alive, not silent. */
+  const FRAME_FLOW_MS = 30_000;
+  /** No CURRENT frame for this long while frames still flow ⇒ backlogged. */
+  const STALE_STREAM_MS = 45_000;
+  /** Minimum gap between REST tail refreshes during a backlog. Kept modest —
+   *  every OANDA visitor shares a handful of practice accounts (and the CF
+   *  relay has a daily quota), so a refresh is only ever spent while the
+   *  stream is actually not delivering. */
+  const TAIL_POLL_MS = 15_000;
+  let lastFrameAt = 0;
+  let lastFreshFrameAt = 0;
+  let pollNotBefore = 0;
+  let pollMisses = 0;
+  let feedDelayedUntil = 0;
+  let tailPolling = false;
+  let tailWatchTimer: ReturnType<typeof setInterval> | null = null;
+  /** True while the provider is feeding backlogged (minutes-old) frames. */
+  const feedDelayed = ref(false);
+
   // Map time → index for O(1) update-or-append. Maintained INCREMENTALLY
   // by the writers below (replace/prepend/append/truncate) instead of a
   // computed that rebuilt a 20k-entry Map on every live tick.
@@ -333,6 +371,15 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
         // Live ticks before history lands would create a lonely candle at the
         // wrong price context; drop them too.
         if (awaitingHistory.value) return;
+        // Provider backlog (see STALE_FRAME_MS above): frames are flowing but
+        // minutes old. Applying one would rewrite an old bucket and leave the
+        // tail frozen, so drop it — pollTail() keeps the chart moving.
+        lastFrameAt = performance.now();
+        if (isStaleFrame(candle)) return;
+        lastFreshFrameAt = performance.now();
+        pollMisses = 0;
+        feedDelayedUntil = 0;
+        feedDelayed.value = false;
         // Replay owns a closed historical window: the stream's "now" candles
         // are days past `dataEnd` (stepping never reveals them), and appending
         // them leaves the series with a gap the chart draws as two adjacent
@@ -419,6 +466,14 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     if (!last) return false;
     const tfSec = TIMEFRAME_SECONDS[timeframe.value] ?? 60;
     return candle.time - last.time > tfSec;
+  }
+
+  /** Opposite of isFarFromTail: the candle's bucket ended long ago, so the
+   *  provider is replaying a backlog, not streaming the live edge. Buckets
+   *  that are still open (or in the future on 1d/1w/1M) are never stale. */
+  function isStaleFrame(candle: Candle): boolean {
+    const tfSec = TIMEFRAME_SECONDS[timeframe.value] ?? 60;
+    return Date.now() - (candle.time + tfSec) * 1000 > STALE_FRAME_MS;
   }
 
   function applyCandle(candle: Candle, closed: boolean): void {
@@ -676,6 +731,15 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     const last = candles.value[candles.value.length - 1];
     if (last && client.seed) client.seed(last);
     client.subscribe(instrument.value, timeframe.value);
+    // New subscription: forget the previous pair's frame cadence so the
+    // backlog watch starts from a clean slate instead of carrying the old
+    // view's staleness into the new one.
+    lastFrameAt = performance.now();
+    lastFreshFrameAt = lastFrameAt;
+    pollNotBefore = 0;
+    pollMisses = 0;
+    feedDelayedUntil = 0;
+    feedDelayed.value = false;
   }
 
   async function setTimeframe(next: Timeframe): Promise<void> {
@@ -761,6 +825,96 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     }
   }
 
+  /** True when the visible tail has fallen behind the clock: the newest
+   *  candle's bucket already ended more than a few seconds ago, so no fresh
+   *  data has reached the series since. A healthy live feed always has the
+   *  still-open bucket (or a future one on 1d/1w/1M) at the tail. */
+  function tailIsBehind(): boolean {
+    const last = candles.value[candles.value.length - 1];
+    if (!last) return false;
+    const tfSec = TIMEFRAME_SECONDS[timeframe.value] ?? 60;
+    return Date.now() / 1000 - (last.time + tfSec) > 15;
+  }
+
+  /** One small REST tail fetch while the live feed is not delivering the
+   *  current bucket — a backlogged stream, or a connection that stays silent
+   *  after the news burst. REST was current all along (only the pricing
+   *  stream lags/hangs), so this is what keeps the forming candle moving
+   *  until the provider recovers. If even that small window starts more than
+   *  a couple of buckets past our stored tail, the series has a hole (the
+   *  outage outlasted the window) — escalate to the full resync, which fills
+   *  the gap and re-primes the aggregator, instead of gluing two regions
+   *  together (the chart draws adjacent bars, so a gap paints as one giant
+   *  candle). */
+  async function pollTail(): Promise<void> {
+    if (tailPolling || resyncing || awaitingHistory.value) return;
+    const replay = useReplayStore();
+    if (replay.active && replay.dataEnd !== null) return;
+    const mySeq = loadSeq;
+    const wantInstrument = instrument.value;
+    const wantTimeframe = timeframe.value;
+    const tfSec = TIMEFRAME_SECONDS[wantTimeframe as keyof typeof TIMEFRAME_SECONDS] ?? 60;
+    tailPolling = true;
+    liveSyncDepth++;
+    try {
+      const data = await fetchCandles(wantInstrument, wantTimeframe, 5);
+      if (mySeq !== loadSeq) return;
+      if (instrument.value !== wantInstrument || timeframe.value !== wantTimeframe) return;
+      if (data.length === 0) return;
+      const tail = candles.value[candles.value.length - 1];
+      if (tail && data[0]!.time - tail.time > Math.max(tfSec * 2, 120)) {
+        void resyncVisible();
+        return;
+      }
+      const newest = data[data.length - 1]!;
+      if (tail && newest.time < tail.time) {
+        // The provider's own history has nothing newer either — the market is
+        // closed, not delayed. Back off so a weekend never polls the relay.
+        pollMisses++;
+      } else {
+        // History keeps up with (or leads) what the stream delivered ⇒ the
+        // feed is behind; say so instead of letting the tail look like a
+        // quiet market.
+        pollMisses = 0;
+        if (!tail || newest.time > tail.time) {
+          feedDelayedUntil = performance.now() + 60_000;
+        }
+      }
+      candles.value = mergeCandles(candles.value, data);
+      rebuildTimeIndex();
+    } catch {
+      // provider still behind / offline — the next tick tries again
+    } finally {
+      tailPolling = false;
+      liveSyncDepth--;
+      const backoff = Math.min(TAIL_POLL_MS * 2 ** Math.min(pollMisses, 5), 300_000);
+      pollNotBefore = performance.now() + backoff;
+    }
+  }
+
+  /** 5s heartbeat that notices the tail has stopped tracking the clock — a
+   *  backlogged stream (frames arriving, none current) or a connection that
+   *  stays silent while still reporting "connected" — and drives the REST
+   *  tail refresh until it recovers. Idle on a hidden tab, while history is
+   *  loading, and once a poll proves the market really is closed. */
+  function startTailWatch(): void {
+    if (tailWatchTimer) return;
+    tailWatchTimer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      if (awaitingHistory.value || candles.value.length === 0) return;
+      const nowMs = performance.now();
+      feedDelayed.value = nowMs < feedDelayedUntil;
+      // Backlog signature: frames still arrive, but none is current.
+      const backlogged =
+        lastFreshFrameAt > 0 &&
+        nowMs - lastFrameAt < FRAME_FLOW_MS &&
+        nowMs - lastFreshFrameAt > STALE_STREAM_MS;
+      if (!backlogged && !tailIsBehind() && nowMs >= feedDelayedUntil) return;
+      if (nowMs < pollNotBefore) return;
+      void pollTail();
+    }, 5_000);
+  }
+
   function init(): void {
     // Kick off history load + subscription; the seeding in subscribeCurrent
     // uses the freshly loaded history (server feed also subscribes on open).
@@ -772,6 +926,7 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     // ones in place.
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("online", onVisibility);
+    startTailWatch();
   }
 
   let resyncing = false;
@@ -869,6 +1024,11 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
 
   function destroy(): void {
     releaseLiveHold();
+    if (tailWatchTimer) {
+      clearInterval(tailWatchTimer);
+      tailWatchTimer = null;
+    }
+    feedDelayed.value = false;
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("online", onVisibility);
     if (ws) {
@@ -886,6 +1046,9 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     isLoading,
     isLoadingMore,
     hasMore,
+    /** True while the provider feed is backlogged and the tail is being
+     *  refreshed from REST (see the lagging-provider guard above). */
+    feedDelayed,
     init,
     destroy,
     setInstrument,
