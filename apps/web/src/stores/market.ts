@@ -245,16 +245,20 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
   const STALE_FRAME_MS = 120_000;
   /** Frames seen this recently ⇒ the stream is alive, not silent. */
   const FRAME_FLOW_MS = 30_000;
-  /** No CURRENT frame for this long while frames still flow ⇒ backlogged. */
-  const STALE_STREAM_MS = 45_000;
-  /** Gap between REST tail refreshes while the feed is delayed. Fast on
-   *  purpose: during a provider backlog this is the only thing keeping the
-   *  forming candle live, and a 2s cadence reads as streaming. It backs off
+  /** A stream whose newest frame is still in a bucket that already closed is
+   *  backlogged (OANDA replays its queue in order after a news burst). A few
+   *  seconds of slack absorbs normal delivery latency. */
+  const FRAME_LAG_SLACK_S = 5;
+  /** Gap between REST tail refreshes while the feed is delayed. Under one
+   *  second on average: during a provider backlog this poll IS the live feed,
+   *  so the forming candle has to move the way ticks would. It backs off
    *  exponentially (up to 5 min) the moment REST also has nothing newer — a
-   *  closed market, not a delay — so it costs nothing on a normal day. */
-  const TAIL_POLL_MS = 2_000;
+   *  closed market, not a delay — so a healthy day costs nothing. */
+  const TAIL_POLL_MS = 900;
   let lastFrameAt = 0;
-  let lastFreshFrameAt = 0;
+  /** Newest bucket time the stream has delivered (even if that frame was
+   *  dropped as stale) — tells us the feed is behind, not just quiet. */
+  let lastFrameBucketAt = 0;
   let pollNotBefore = 0;
   let pollMisses = 0;
   let feedDelayedUntil = 0;
@@ -374,8 +378,8 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
         // minutes old. Applying one would rewrite an old bucket and leave the
         // tail frozen, so drop it — pollTail() keeps the chart moving.
         lastFrameAt = performance.now();
+        lastFrameBucketAt = Math.max(lastFrameBucketAt, candle.time);
         if (isStaleFrame(candle)) return;
-        lastFreshFrameAt = performance.now();
         pollMisses = 0;
         feedDelayedUntil = 0;
         // Replay owns a closed historical window: the stream's "now" candles
@@ -735,7 +739,7 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     // backlog watch starts from a clean slate instead of carrying the old
     // view's staleness into the new one.
     lastFrameAt = performance.now();
-    lastFreshFrameAt = lastFrameAt;
+    lastFrameBucketAt = last ? last.time : 0;
     pollNotBefore = 0;
     pollMisses = 0;
     feedDelayedUntil = 0;
@@ -858,13 +862,17 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     const wantInstrument = instrument.value;
     const wantTimeframe = timeframe.value;
     const tfSec = TIMEFRAME_SECONDS[wantTimeframe as keyof typeof TIMEFRAME_SECONDS] ?? 60;
+    const startedAt = performance.now();
     tailPolling = true;
     liveSyncDepth++;
     try {
       const data = await fetchCandles(wantInstrument, wantTimeframe, 5);
       if (mySeq !== loadSeq) return;
       if (instrument.value !== wantInstrument || timeframe.value !== wantTimeframe) return;
-      if (data.length === 0) return;
+      if (data.length === 0) {
+        pollMisses++;
+        return;
+      }
       const tail = candles.value[candles.value.length - 1];
       if (tail && data[0]!.time - tail.time > Math.max(tfSec * 2, 120)) {
         void resyncVisible();
@@ -887,12 +895,16 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
       candles.value = mergeCandles(candles.value, data);
       rebuildTimeIndex();
     } catch {
-      // provider still behind / offline — the next tick tries again
+      // provider still behind / rate-limited / offline — back off instead of
+      // hammering it every second
+      pollMisses++;
     } finally {
       tailPolling = false;
       liveSyncDepth--;
-      const backoff = Math.min(TAIL_POLL_MS * 2 ** Math.min(pollMisses, 7), 300_000);
-      pollNotBefore = performance.now() + backoff;
+      const backoff = Math.min(TAIL_POLL_MS * 2 ** Math.min(pollMisses, 8), 300_000);
+      // Spread concurrent visitors across the second so a news-time crowd
+      // never hits the shared practice tokens in lockstep.
+      pollNotBefore = startedAt + backoff + Math.random() * 120;
     }
   }
 
@@ -900,23 +912,28 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
    *  backlogged stream (frames arriving, none current) or a connection that
    *  stays silent while still reporting "connected" — and drives the REST
    *  tail refresh until it recovers. Idle on a hidden tab, while history is
-   *  loading, and once a poll proves the market really is closed. Tick is
-   *  half the poll interval so the 5s cadence is actually met. */
+   *  loading, and once a poll proves the market really is closed. Ticks every
+   *  quarter second so the sub-second poll cadence is actually met (a poll is
+   *  awaited, so a slower tick would stretch the gap). */
   function startTailWatch(): void {
     if (tailWatchTimer) return;
     tailWatchTimer = setInterval(() => {
       if (document.visibilityState === "hidden") return;
       if (awaitingHistory.value || candles.value.length === 0) return;
       const nowMs = performance.now();
-      // Backlog signature: frames still arrive, but none is current.
+      const tfSec = TIMEFRAME_SECONDS[timeframe.value] ?? 60;
+      // Backlog signature: frames still arrive, but the newest one is still in
+      // a bucket that closed long ago — the provider is replaying old data,
+      // not reporting a quiet market.
+      const framesFlowing = lastFrameAt > 0 && nowMs - lastFrameAt < FRAME_FLOW_MS;
       const backlogged =
-        lastFreshFrameAt > 0 &&
-        nowMs - lastFrameAt < FRAME_FLOW_MS &&
-        nowMs - lastFreshFrameAt > STALE_STREAM_MS;
+        framesFlowing &&
+        lastFrameBucketAt > 0 &&
+        Date.now() / 1000 - (lastFrameBucketAt + tfSec) > FRAME_LAG_SLACK_S;
       if (!backlogged && !tailIsBehind() && nowMs >= feedDelayedUntil) return;
       if (nowMs < pollNotBefore) return;
       void pollTail();
-    }, 2_500);
+    }, 250);
   }
 
   function init(): void {
