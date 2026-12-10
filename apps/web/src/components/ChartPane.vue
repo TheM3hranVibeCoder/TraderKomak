@@ -7925,7 +7925,7 @@ onBeforeUnmount(() => {
     <!-- Pine Script editor dock (bottom overlay) -->
     <PineEditor v-if="pineEditorOpen" />
 
-    <div v-if="isLoading" class="overlay center loading-only">
+    <div v-if="isLoading && candles.length === 0" class="overlay center loading-only">
       <span class="overlay-spinner large"></span>
     </div>
     <!-- A history-fetch failure must NEVER blank a chart that still has

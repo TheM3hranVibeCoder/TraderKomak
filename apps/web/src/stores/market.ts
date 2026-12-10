@@ -559,8 +559,10 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
         lastError = e;
         if (attempt < 3) {
           await new Promise((r) => setTimeout(r, 700 * attempt));
-          // Stop retrying if the user switched away while we waited
-          if (mySeq !== loadSeq) return;
+          // Stop retrying if the user switched away while we waited. `break`
+          // (not `return`) so the outer try/finally still runs — a bare
+          // return skipped it and left the loading spinner up forever.
+          if (mySeq !== loadSeq) break;
         }
       }
     }
@@ -797,6 +799,11 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     candles.value = saved.length > 0 ? saved.slice() : [];
     rebuildTimeIndex();
     error.value = null;
+    // A history fetch that was still in flight for the tab we just left is
+    // abandoned above (loadSeq moved on), so its spinner would never clear —
+    // it used to sit over the freshly restored, fully painted chart. This
+    // view is already rendered from its saved series: nothing is loading.
+    isLoading.value = false;
     hasMore.value = savedHasMore;
     awaitingHistory.value = false;
     subscribeCurrent();

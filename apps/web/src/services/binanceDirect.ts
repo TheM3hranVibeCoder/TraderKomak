@@ -68,6 +68,10 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const BACKOFF_BASE_MS = 350;
 const BACKOFF_CAP_MS = 30_000;
 const GATE_PING_INTERVAL_MS = 25_000;
+/** A silent-but-open kline socket (ISP/edge dropped it without a close event)
+ *  is treated as dead after this long. Binance pushes a kline update on every
+ *  trade, so minutes of silence mean the connection is gone, not a quiet pair. */
+const SILENCE_WATCHDOG_MS = 180_000;
 
 /** Sticky REST source — once a source proves it works for this visitor it is
  *  tried first (except for day-and-coarser charts, where the canonical order
@@ -552,6 +556,9 @@ export class BinanceDirectStream {
   private attempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  /** Silence watchdog: a dropped-but-not-closed socket never fires `close`. */
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastMessageAt = 0;
   private closedByUser = false;
   private paused = false;
   /** Did the current socket ever reach OPEN? (detects blocked first dials) */
@@ -648,12 +655,37 @@ export class BinanceDirectStream {
       this.reconnectTimer = null;
     }
     this.stopPing();
+    this.stopWatchdog();
   }
 
   private stopPing(): void {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+  }
+
+  /** A Binance kline stream pushes an update on every trade (≈1/s on a live
+   *  market). A socket that ISPs/edges silently drop — the common failure in
+   *  Iran during a news burst — never fires `close`, so without this the
+   *  chart sits "connected" on a dead socket with no ticks and no recovery.
+   *  Tear it down and let the normal reconnect/backfill path run. */
+  private startWatchdog(ws: WebSocket): void {
+    this.stopWatchdog();
+    this.watchdogTimer = setInterval(() => {
+      if (this.closedByUser || this.paused || this.ws !== ws) return;
+      if (Date.now() - this.lastMessageAt < SILENCE_WATCHDOG_MS) return;
+      this.stopWatchdog();
+      this.teardownSocket();
+      this.handlers.onStatus("reconnecting");
+      this.scheduleReconnect();
+    }, 15_000);
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
   }
 
@@ -716,6 +748,8 @@ export class BinanceDirectStream {
       if (this.ws !== ws) return;
       this.openedOnce = true;
       this.attempt = 0;
+      this.lastMessageAt = Date.now();
+      this.startWatchdog(ws);
       wsMode = kind; // stick with whichever source worked
       if (kind === "gate") {
         this.sendGateSubscriptions(ws, cur, tfSec);
@@ -803,6 +837,7 @@ export class BinanceDirectStream {
   }
 
   private handleMessage(raw: unknown): void {
+    this.lastMessageAt = Date.now();
     let text: string;
     if (typeof raw === "string") text = raw;
     else if (raw instanceof ArrayBuffer) text = new TextDecoder().decode(raw);
