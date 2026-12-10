@@ -247,12 +247,12 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
   const FRAME_FLOW_MS = 30_000;
   /** No CURRENT frame for this long while frames still flow ⇒ backlogged. */
   const STALE_STREAM_MS = 45_000;
-  /** Gap between REST tail refreshes while the feed is delayed. Aggressive on
-   *  purpose: during a provider backlog this is the ONLY thing keeping the
-   *  forming candle live, and a 5s cadence reads as streaming. The cadence
-   *  backs off exponentially (up to 5 min) as soon as REST also has nothing
-   *  newer — a closed market, not a delay. */
-  const TAIL_POLL_MS = 5_000;
+  /** Gap between REST tail refreshes while the feed is delayed. Fast on
+   *  purpose: during a provider backlog this is the only thing keeping the
+   *  forming candle live, and a 2s cadence reads as streaming. It backs off
+   *  exponentially (up to 5 min) the moment REST also has nothing newer — a
+   *  closed market, not a delay — so it costs nothing on a normal day. */
+  const TAIL_POLL_MS = 2_000;
   let lastFrameAt = 0;
   let lastFreshFrameAt = 0;
   let pollNotBefore = 0;
@@ -260,8 +260,6 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
   let feedDelayedUntil = 0;
   let tailPolling = false;
   let tailWatchTimer: ReturnType<typeof setInterval> | null = null;
-  /** True while the provider is feeding backlogged (minutes-old) frames. */
-  const feedDelayed = ref(false);
 
   // Map time → index for O(1) update-or-append. Maintained INCREMENTALLY
   // by the writers below (replace/prepend/append/truncate) instead of a
@@ -380,7 +378,6 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
         lastFreshFrameAt = performance.now();
         pollMisses = 0;
         feedDelayedUntil = 0;
-        feedDelayed.value = false;
         // Replay owns a closed historical window: the stream's "now" candles
         // are days past `dataEnd` (stepping never reveals them), and appending
         // them leaves the series with a gap the chart draws as two adjacent
@@ -742,7 +739,6 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     pollNotBefore = 0;
     pollMisses = 0;
     feedDelayedUntil = 0;
-    feedDelayed.value = false;
   }
 
   async function setTimeframe(next: Timeframe): Promise<void> {
@@ -912,7 +908,6 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
       if (document.visibilityState === "hidden") return;
       if (awaitingHistory.value || candles.value.length === 0) return;
       const nowMs = performance.now();
-      feedDelayed.value = nowMs < feedDelayedUntil;
       // Backlog signature: frames still arrive, but none is current.
       const backlogged =
         lastFreshFrameAt > 0 &&
@@ -1037,7 +1032,6 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
       clearInterval(tailWatchTimer);
       tailWatchTimer = null;
     }
-    feedDelayed.value = false;
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("online", onVisibility);
     if (ws) {
@@ -1055,9 +1049,6 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     isLoading,
     isLoadingMore,
     hasMore,
-    /** True while the provider feed is backlogged and the tail is being
-     *  refreshed from REST (see the lagging-provider guard above). */
-    feedDelayed,
     init,
     destroy,
     setInstrument,

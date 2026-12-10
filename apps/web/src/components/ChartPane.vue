@@ -7933,13 +7933,6 @@ onBeforeUnmount(() => {
          small banner instead of the full-screen error. -->
     <div v-else-if="error && candles.length > 0" class="data-hiccup">⚠ {{ error }} — retrying…</div>
     <div v-else-if="error" class="overlay error">⚠ {{ error }}</div>
-    <!-- Provider backlog (OANDA's practice pricing feed during a news burst):
-         frames keep arriving but minutes old, so the tail is refreshed from
-         REST instead. Say it out loud — a frozen-looking last candle must
-         never be mistaken for a quiet market. -->
-    <div v-else-if="market.feedDelayed && candles.length > 0" class="data-hiccup">
-      ⚠ Live feed delayed — refreshing the last candles from history…
-    </div>
     <div v-else-if="candles.length === 0" class="overlay muted center">
       <span class="overlay-title">No candles yet — waiting for market data</span>
       <span class="hint">Check that the market server is running and OANDA credentials are configured. On weekends the market is closed.</span>
