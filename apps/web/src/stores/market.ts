@@ -247,11 +247,12 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
   const FRAME_FLOW_MS = 30_000;
   /** No CURRENT frame for this long while frames still flow ⇒ backlogged. */
   const STALE_STREAM_MS = 45_000;
-  /** Minimum gap between REST tail refreshes during a backlog. Kept modest —
-   *  every OANDA visitor shares a handful of practice accounts (and the CF
-   *  relay has a daily quota), so a refresh is only ever spent while the
-   *  stream is actually not delivering. */
-  const TAIL_POLL_MS = 15_000;
+  /** Gap between REST tail refreshes while the feed is delayed. Aggressive on
+   *  purpose: during a provider backlog this is the ONLY thing keeping the
+   *  forming candle live, and a 5s cadence reads as streaming. The cadence
+   *  backs off exponentially (up to 5 min) as soon as REST also has nothing
+   *  newer — a closed market, not a delay. */
+  const TAIL_POLL_MS = 5_000;
   let lastFrameAt = 0;
   let lastFreshFrameAt = 0;
   let pollNotBefore = 0;
@@ -894,16 +895,17 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
     } finally {
       tailPolling = false;
       liveSyncDepth--;
-      const backoff = Math.min(TAIL_POLL_MS * 2 ** Math.min(pollMisses, 5), 300_000);
+      const backoff = Math.min(TAIL_POLL_MS * 2 ** Math.min(pollMisses, 7), 300_000);
       pollNotBefore = performance.now() + backoff;
     }
   }
 
-  /** 5s heartbeat that notices the tail has stopped tracking the clock — a
+  /** Heartbeat that notices the tail has stopped tracking the clock — a
    *  backlogged stream (frames arriving, none current) or a connection that
    *  stays silent while still reporting "connected" — and drives the REST
    *  tail refresh until it recovers. Idle on a hidden tab, while history is
-   *  loading, and once a poll proves the market really is closed. */
+   *  loading, and once a poll proves the market really is closed. Tick is
+   *  half the poll interval so the 5s cadence is actually met. */
   function startTailWatch(): void {
     if (tailWatchTimer) return;
     tailWatchTimer = setInterval(() => {
@@ -919,7 +921,7 @@ export const useMarketStore = defineStore("market", () => {  const instrument = 
       if (!backlogged && !tailIsBehind() && nowMs >= feedDelayedUntil) return;
       if (nowMs < pollNotBefore) return;
       void pollTail();
-    }, 5_000);
+    }, 2_500);
   }
 
   function init(): void {
