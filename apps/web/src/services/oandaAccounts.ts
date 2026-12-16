@@ -26,8 +26,8 @@ export interface OandaAccount {
 }
 
 export const OANDA_ACCOUNTS: OandaAccount[] = [
-  { id: "101-001-40494694-001", token: "168123a8785fdfae406644276a28719e-abe5b327c3d1e3324218f7a642303bea" },
-  { id: "101-001-40494533-001", token: "04b34587b79f68cd2eba9aadac1cd318-0ba55e7fc5b64c23d7204a8b593cab63" },
+  { id: "101-001-40494694-001", token: "bb5f06bdbd1639753af69cb697aea136-afc53d5fb56a31de5ec0deaa776e3e57" },
+  { id: "101-001-40494533-001", token: "8bb9a6287867f58cc57192b8d597f4fd-e84664acb5361fbcba2d6499a020c14e" },
 ];
 
 const PICK_KEY = "tk-oanda-acct";
@@ -68,13 +68,20 @@ function persist(idx: number): void {
 export function currentOandaAccount(): OandaAccount | null {
   if (OANDA_ACCOUNTS.length === 0) return null;
   const usable = (i: number): boolean => !retired.has(i) && !cooling(i);
-  let idx = -1;
+  let raw: string | null = null;
   try {
-    idx = Number(localStorage.getItem(PICK_KEY));
+    raw = localStorage.getItem(PICK_KEY);
   } catch {}
+  // Number(null) is 0, so a missing key used to look like "index 0 is stored"
+  // — every first-time visitor landed on the same account, which is exactly
+  // what the pool was supposed to prevent.
+  let idx = raw === null ? -1 : Number(raw);
   if (!Number.isInteger(idx) || idx < 0 || idx >= OANDA_ACCOUNTS.length || !usable(idx)) {
-    idx = OANDA_ACCOUNTS.findIndex((_, i) => usable(i));
-    if (idx < 0) return null;
+    // First visit (or a stored account went bad): pick a RANDOM usable one so
+    // a crowd spreads across the pool instead of everyone landing on index 0.
+    const candidates = OANDA_ACCOUNTS.map((_, i) => i).filter((i) => usable(i));
+    if (candidates.length === 0) return null;
+    idx = candidates[Math.floor(Math.random() * candidates.length)]!;
     persist(idx);
   }
   return OANDA_ACCOUNTS[idx]!;
